@@ -1,11 +1,11 @@
 /**
  * Schedule is allowed only when the bridge is free for a new cycle:
- * - no Active regular/adhoc schedule waiting, and
+ * - no Active regular/adhoc schedule waiting (unless that cycle’s inspection is already approved), and
  * - no open inspection (pending / ongoing / awaiting BMC / rejected).
  *
  * Allowed when:
  * - first schedule (no Active schedule, no inspection), or
- * - previous inspection fully BMC-approved / closed and schedules are InActive.
+ * - previous inspection fully BMC-approved / closed (stale Active schedule rows do not block).
  *
  * Rejected inspections are corrected in place — no new schedule.
  */
@@ -22,6 +22,14 @@ function isActiveScheduleStatus(value) {
   return s === 'active' || s === ''
 }
 
+function inspectionAllowsNewSchedule(latest) {
+  if (!latest) return false
+  const status = norm(latest.status)
+  const bmc = norm(latest.bmc_inspection_status || 'no')
+  if (status === 'closed') return true
+  return status === 'approved' && bmc === 'approved'
+}
+
 /**
  * @param {import('mysql2/promise').Pool} pool
  * @param {number} bridgeId
@@ -33,7 +41,8 @@ export async function getBridgeScheduleGate(pool, bridgeId, getInspectionIdColum
     return { allowed: false, reason: 'Invalid bridge id', latest: null, schedules: null }
   }
 
-  const [[regRows], [adhocRows]] = await Promise.all([
+  const idCol = await getInspectionIdColumn()
+  const [[regRows], [adhocRows], [inspRows]] = await Promise.all([
     pool.query(
       `SELECT si_id, status FROM schedule_inspecion
        WHERE bridge_id = ? ORDER BY si_id DESC LIMIT 1`,
@@ -44,10 +53,19 @@ export async function getBridgeScheduleGate(pool, bridgeId, getInspectionIdColum
        WHERE bridge_id = ? ORDER BY adhoc_inspecion_id DESC LIMIT 1`,
       [id],
     ),
+    pool.query(
+      `SELECT \`${idCol}\` AS inspection_id, status, bmc_inspection_status, created_on
+       FROM bridge_inspection
+       WHERE bridge_id = ?
+       ORDER BY \`${idCol}\` DESC
+       LIMIT 1`,
+      [id],
+    ),
   ])
 
   const regular = regRows[0] || null
   const adhoc = adhocRows[0] || null
+  const latest = inspRows[0] || null
   const regularActive = Boolean(regular && isActiveScheduleStatus(regular.status))
   const adhocActive = Boolean(adhoc && isActiveScheduleStatus(adhoc.status))
   const schedules = {
@@ -59,41 +77,30 @@ export async function getBridgeScheduleGate(pool, bridgeId, getInspectionIdColum
     adhoc_active: adhocActive,
   }
 
-  if (regularActive || adhocActive) {
+  const cycleComplete = inspectionAllowsNewSchedule(latest)
+
+  // Active schedule locks until this cycle’s inspection is approved.
+  // Stale Active rows after approval must not keep buttons locked.
+  if ((regularActive || adhocActive) && !cycleComplete) {
     return {
       allowed: false,
       reason:
         'A schedule is already active for this bridge. Both schedule actions stay locked until the inspection is approved.',
-      latest: null,
+      latest,
       schedules,
     }
   }
 
-  const idCol = await getInspectionIdColumn()
-  const [rows] = await pool.query(
-    `SELECT \`${idCol}\` AS inspection_id, status, bmc_inspection_status, created_on
-     FROM bridge_inspection
-     WHERE bridge_id = ?
-     ORDER BY \`${idCol}\` DESC
-     LIMIT 1`,
-    [id],
-  )
-
-  const latest = rows[0] || null
   if (!latest) {
     return { allowed: true, reason: null, latest: null, schedules }
   }
 
+  if (cycleComplete) {
+    return { allowed: true, reason: null, latest, schedules }
+  }
+
   const status = norm(latest.status)
   const bmc = norm(latest.bmc_inspection_status || 'no')
-
-  if (status === 'approved' && bmc === 'approved') {
-    return { allowed: true, reason: null, latest, schedules }
-  }
-
-  if (status === 'closed') {
-    return { allowed: true, reason: null, latest, schedules }
-  }
 
   if (bmc === 'rejected') {
     return {

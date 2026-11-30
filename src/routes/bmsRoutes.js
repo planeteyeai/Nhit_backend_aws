@@ -1042,6 +1042,29 @@ async function insertScheduleNotification({
   return ins.insertId
 }
 
+/** Mark Active regular/adhoc schedules InActive once the cycle is finished (start or BMC approve). */
+async function deactivateActiveSchedulesForBridge(bridgeId, userId = 0) {
+  const id = Number(bridgeId)
+  if (!id) return
+  const uid = Number(userId) || 0
+  await Promise.all([
+    pool.query(
+      `UPDATE schedule_inspecion
+       SET status = 'InActive', updated_by = ?, updated_on = CURDATE()
+       WHERE bridge_id = ?
+         AND LOWER(REPLACE(TRIM(COALESCE(status, '')), '-', '')) IN ('active', '')`,
+      [uid, id],
+    ),
+    pool.query(
+      `UPDATE schedule_adhoc_inspecion
+       SET status = 'InActive', updated_by = ?, updated_on = CURDATE()
+       WHERE bridge_id = ?
+         AND LOWER(REPLACE(TRIM(COALESCE(status, '')), '-', '')) IN ('active', '')`,
+      [uid, id],
+    ),
+  ])
+}
+
 /** PHP bmc/Bridge.php schedule_inspecion — create pending site notifications. */
 async function syncRegularScheduleNotifications(bridgeId, siId, { preMonth, postMonth, routineMonth }) {
   const created = []
@@ -3923,6 +3946,16 @@ router.post('/inspections/:inspectionId/approve', requireReviewer, async (req, r
        WHERE bridge_inspection_id = ?`,
       [req.user?.uid || 0, id]
     )
+    try {
+      const [bridgeRows] = await pool.query(
+        'SELECT bridge_id FROM bridge_inspection WHERE bridge_inspection_id = ? LIMIT 1',
+        [id],
+      )
+      const bridgeId = Number(bridgeRows[0]?.bridge_id || 0)
+      if (bridgeId) await deactivateActiveSchedulesForBridge(bridgeId, req.user?.uid || 0)
+    } catch (schedErr) {
+      console.warn('[approve] schedule deactivate failed:', schedErr?.message || schedErr)
+    }
     auditLog('workflow.inspection.approve', { target: id }, req)
     res.json({ success: true })
   } catch (e) {
@@ -4018,6 +4051,16 @@ router.post('/bmc/inspection/confirm_by_bmc', requireReviewer, async (req, res) 
          WHERE bridge_inspection_id = ?`,
         [req.user?.uid || 0, id]
       )
+      try {
+        const [bridgeRows] = await pool.query(
+          'SELECT bridge_id FROM bridge_inspection WHERE bridge_inspection_id = ? LIMIT 1',
+          [id],
+        )
+        const bridgeId = Number(bridgeRows[0]?.bridge_id || 0)
+        if (bridgeId) await deactivateActiveSchedulesForBridge(bridgeId, req.user?.uid || 0)
+      } catch (schedErr) {
+        console.warn('[confirm_by_bmc] schedule deactivate failed:', schedErr?.message || schedErr)
+      }
       return res.json({ success: true })
     }
     // treat anything else as rejected
@@ -8204,6 +8247,27 @@ router.post('/schedule-inspecion-notification/:notificationId/start', requireAut
       `UPDATE schedule_inspecion_notification SET status = 'Read' WHERE notification_id = ?`,
       [notificationId],
     )
+
+    // Same as /schedule-inspecion/:siId/start — leave Scheduled once inspection is started.
+    const linkedSiId = Number(notification.si_id || 0)
+    const linkedAdhocId = Number(notification.adhoc_inspecion_id || 0)
+    if (linkedSiId) {
+      await pool.query(
+        `UPDATE schedule_inspecion
+         SET status = 'InActive', updated_by = ?, updated_on = CURDATE()
+         WHERE si_id = ?`,
+        [req.user?.uid || 0, linkedSiId],
+      )
+    } else if (linkedAdhocId) {
+      await pool.query(
+        `UPDATE schedule_adhoc_inspecion
+         SET status = 'InActive', updated_by = ?, updated_on = CURDATE()
+         WHERE adhoc_inspecion_id = ?`,
+        [req.user?.uid || 0, linkedAdhocId],
+      )
+    } else {
+      await deactivateActiveSchedulesForBridge(bridgeId, req.user?.uid || 0)
+    }
 
     res.status(201).json({ success: true, bridge_inspection_id: inspectionId })
   } catch (e) {
