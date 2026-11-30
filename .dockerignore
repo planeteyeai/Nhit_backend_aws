@@ -9,6 +9,4 @@ dist
 coverage
 *.log
 test
-upload/**
-!upload/README.md
 tmp
