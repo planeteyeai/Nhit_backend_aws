@@ -32,10 +32,23 @@ const PWD_WINDOW_MS = 15 * 60 * 1000
 /** @type {Map<string, { failures: number, firstFailureAt: number, lockedUntil: number }>} */
 const attempts = new Map()
 
+// Periodically drop expired entries (bounded memory under username/IP spraying).
+const sweeper = setInterval(() => {
+  const now = Date.now()
+  for (const key of attempts.keys()) purgeExpired(key, now)
+  while (attempts.size > 100_000) {
+    const oldest = attempts.keys().next().value
+    if (oldest === undefined) break
+    attempts.delete(oldest)
+  }
+}, 60_000)
+if (typeof sweeper.unref === 'function') sweeper.unref()
+
 function normalizeUsername(value) {
   return String(value || '')
     .trim()
     .toLowerCase()
+    .slice(0, 100)
 }
 
 function pairKey(req, username) {

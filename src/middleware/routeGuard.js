@@ -62,7 +62,11 @@ function isPublicRoute(req) {
     return true
   }
 
-  if (method === 'POST' && (path === '/login' || path === '/login_con/check_login' || path === '/logout')) {
+  // Login / logout / refresh authenticate themselves (credentials, refresh cookie + origin check).
+  if (
+    method === 'POST' &&
+    (path === '/login' || path === '/login_con/check_login' || path === '/logout' || path === '/auth/refresh')
+  ) {
     return true
   }
 

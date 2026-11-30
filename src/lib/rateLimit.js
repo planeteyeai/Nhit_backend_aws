@@ -29,6 +29,14 @@ export function createFixedWindowRateLimit({
 }) {
   /** @type {Map<string, { count: number, resetAt: number }>} */
   const buckets = new Map()
+  const MAX_KEYS = 50_000
+
+  // Sweep expired buckets so many distinct IPs cannot grow memory without bound.
+  const sweeper = setInterval(() => {
+    const now = Date.now()
+    for (const [k, b] of buckets) if (b.resetAt <= now) buckets.delete(k)
+  }, Math.max(10_000, Math.min(windowMs, 60_000)))
+  if (typeof sweeper.unref === 'function') sweeper.unref()
 
   function purge(key, now) {
     const b = buckets.get(key)
@@ -46,6 +54,10 @@ export function createFixedWindowRateLimit({
     purge(key, now)
     let b = buckets.get(key)
     if (!b) {
+      if (buckets.size >= MAX_KEYS) {
+        const oldest = buckets.keys().next().value
+        if (oldest !== undefined) buckets.delete(oldest)
+      }
       b = { count: 0, resetAt: now + windowMs }
       buckets.set(key, b)
     }
@@ -66,5 +78,6 @@ export function createFixedWindowRateLimit({
   }
 
   middleware.reset = () => buckets.clear()
+  middleware.skip = null
   return middleware
 }

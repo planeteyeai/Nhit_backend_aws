@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { randomUUID } from 'crypto'
 import AdmZip from 'adm-zip'
+import { assertZipWithinLimits } from './security/uploads.js'
 
 const FACE_MAP = {
   px: ['right', 'px'],
@@ -41,6 +42,7 @@ export async function processPanoramaUpload(req, uploadRoot) {
 
   if (filename.endsWith('.zip')) {
     const zip = new AdmZip(file.buffer)
+    assertZipWithinLimits(zip)
     const entries = zip.getEntries().filter((e) => !e.isDirectory && !e.entryName.includes('__MACOSX'))
 
     for (const [faceKey, keywords] of Object.entries(FACE_MAP)) {

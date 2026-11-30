@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import multer from 'multer'
+import crypto from 'crypto'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -13,22 +14,47 @@ import {
   coerceDbUserRole,
   DEFAULT_DB_USER_ROLE,
 } from '../lib/roles.js'
-import { verifyPassword, hashPassword, needsPasswordUpgrade, assertPasswordPolicy } from '../lib/password.js'
+import {
+  verifyPassword,
+  hashPassword,
+  needsPasswordUpgrade,
+  assertPasswordPolicy,
+  burnPasswordCheck,
+  warmPasswordHashing,
+} from '../lib/password.js'
 import {
   signToken,
+  getJwtExpiresIn,
   requireAuth,
   optionalAuth,
   requireUserAdmin,
+  requireReviewer,
   attachDbUserRole,
+  loadActiveDbUser,
+  isReviewerDbRole,
+  isSuperAdminDbRole,
+  isUserAdminDbRole,
+  isBmsDbRole,
 } from '../middleware/auth.js'
 import {
   clearUserSession,
   getUserSessionRow,
   isSessionActive,
-  newSessionId,
+  parseRefreshToken,
+  parseSessionRecord,
+  rotateRefreshToken,
   startUserSession,
-  touchUserSession,
+  upgradeLegacySession,
 } from '../lib/userSession.js'
+import { auditLog } from '../lib/security/audit.js'
+import {
+  clearRefreshCookie,
+  isTrustedCookieRequest,
+  readRefreshCookie,
+  setRefreshCookie,
+} from '../lib/security/cookies.js'
+import { safeSegment, withContentCheck } from '../lib/security/uploads.js'
+import { applyWorkflowFieldGuard } from '../lib/security/workflowGuard.js'
 import { productionRouteGuard } from '../middleware/routeGuard.js'
 import {
   getLoginLockStatus,
@@ -124,6 +150,7 @@ import {
   computeBridgeLifecycleStage,
   bridgeTrackingStatusHint,
 } from '../lib/bridgeLifecycle.js'
+import { getBridgeScheduleGate } from '../lib/bridgeScheduleGate.js'
 import {
   extractSarReportByChainage,
   findSarReportByChainage,
@@ -177,6 +204,7 @@ import {
   mirrorUploadRelPath,
   mirrorUploadRelPaths,
   mirrorPanoramaUploadResult,
+  isS3ObjectKey,
   objectExists,
   pipeBucketObjectToResponse,
   redirectToBucketObject,
@@ -186,6 +214,29 @@ import {
 
 const router = Router()
 router.use(productionRouteGuard)
+
+/**
+ * URL parameters are percent-decoded by Express ("..%2F" becomes "../"). Several handlers build
+ * filesystem paths from them, so every id-like parameter is validated once, centrally.
+ */
+const NUMERIC_PARAMS = ['bridgeId', 'userId', 'pId', 'foundationId', 'superstructureId', 'siId', 'notificationId', 'adhocId', 'expansionJointId', 'expansionPilersId']
+// (Potree :folder/:file are excluded: nested model folders legitimately arrive as %2F and are
+//  validated by sanitizePotreeFile / the S3 key resolver.)
+const SEGMENT_PARAMS = ['pointCloudId', 'inspectionId', 'stationId', 'markerId', 'photoId', 'imageId', 'id', 'key', 'status', 'ratingType', 'componentType', 'name', 'filename']
+for (const name of NUMERIC_PARAMS) {
+  router.param(name, (req, res, next, value) => {
+    if (/^\d{1,12}$/.test(String(value))) return next()
+    return res.status(400).json({ success: false, message: `Invalid ${name}` })
+  })
+}
+for (const name of SEGMENT_PARAMS) {
+  router.param(name, (req, res, next, value) => {
+    const v = String(value)
+    // Never path separators, NUL or "..".
+    if (v.length <= 200 && !v.includes('..') && !/[\/\\\0]/.test(v)) return next()
+    return res.status(400).json({ success: false, message: `Invalid ${name}` })
+  })
+}
 const uploadNone = multer().none()
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -243,7 +294,10 @@ function normalizeUploadSubfolder(value, fallback = 'non_structural_elements') {
     .filter(Boolean)
     .join('/')
   if (!safe) return fallback
-  if (!/^[a-zA-Z0-9_/-]+$/.test(safe)) return fallback
+  if (!/^[a-zA-Z0-9_/-]+$/.test(safe) || safe.length > 120 || safe.split('/').length > 4) return fallback
+  // Never let a client-chosen folder land in protected areas (signatures, report downloads).
+  const top = safe.split('/')[0].toLowerCase()
+  if (top === 'sign' || top === 'download') return fallback
   return safe
 }
 function safeInspectionFolderSegment(value, fallback = 'common') {
@@ -308,7 +362,9 @@ const uploadStorage = multer.diskStorage({
       return cb(null, dir)
     }
     if (req.path.includes('/bridge/update_images/')) {
-      const dir = path.join(uploadRoot, 'bridge_images', String(req.params.bridgeId || 'common'))
+      const bridgeDir = /^\d{1,10}$/.test(String(req.params.bridgeId || '')) ? String(req.params.bridgeId) : null
+      if (!bridgeDir) return cb(uploadRejected('Invalid bridge id'))
+      const dir = path.join(uploadRoot, 'bridge_images', bridgeDir)
       ensureDir(dir)
       return cb(null, dir)
     }
@@ -343,37 +399,49 @@ const uploadStorage = multer.diskStorage({
   },
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase()
+    // Server-generated name: timestamp + 48 random bits + sanitised original name (no dot-files, ≤ 80 chars).
     const safe = String(file.originalname || 'file')
       .replace(/\s+/g, '_')
       .replace(/[^a-zA-Z0-9_.-]/g, '')
-    cb(null, `${Date.now()}-${Math.floor(Math.random() * 1e6)}-${safe || `upload${ext}`}`)
+      .replace(/^\.+/, '')
+      .slice(-80)
+    cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}-${safe || `upload${ext}`}`)
   },
 })
+function uploadRejected(message) {
+  const err = new Error(message)
+  err.status = 400
+  return err
+}
+
+/** SVG is not accepted: it can carry script and is served from the API origin. */
 function imageUploadFilter(_req, file, cb) {
   const name = String(file.originalname || '').toLowerCase()
   const mime = String(file.mimetype || '').toLowerCase()
-  const okExt = /\.(jpe?g|png|gif|webp|bmp|svg)$/i.test(name)
-  const okMime = mime.startsWith('image/') || mime === 'application/octet-stream'
+  const okExt = /\.(jpe?g|png|gif|webp|bmp)$/i.test(name)
+  const okMime = (mime.startsWith('image/') && mime !== 'image/svg+xml') || mime === 'application/octet-stream'
   if (okExt && okMime) return cb(null, true)
-  return cb(new Error('Only image uploads are allowed (jpg, png, gif, webp)'))
+  return cb(uploadRejected('Only image uploads are allowed (jpg, png, gif, webp)'))
 }
 
 function asset3dUploadFilter(_req, file, cb) {
   const name = String(file.originalname || '').toLowerCase()
   if (/\.(glb|gltf|bin|json|obj|mtl|fbx|zip)$/i.test(name)) return cb(null, true)
-  return cb(new Error('Only 3D asset files are allowed (glb, gltf, obj, zip, …)'))
+  return cb(uploadRejected('Only 3D asset files are allowed (glb, gltf, obj, zip, …)'))
 }
 
 function pdfUploadFilter(_req, file, cb) {
   const name = String(file.originalname || '').toLowerCase()
   const mime = String(file.mimetype || '').toLowerCase()
-  if (name.endsWith('.pdf') || mime === 'application/pdf') return cb(null, true)
-  return cb(new Error('Only PDF uploads are allowed'))
+  if (name.endsWith('.pdf') && (mime === 'application/pdf' || mime === 'application/octet-stream')) {
+    return cb(null, true)
+  }
+  return cb(uploadRejected('Only PDF uploads are allowed'))
 }
 
-const upload = multer({
+const upload = withContentCheck(multer({
   storage: uploadStorage,
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024, files: 20, fields: 200, fieldSize: 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     // Signatures + site photos are images; PDFs use dedicated routes with pdfUploadFilter.
     if (String(req.path || '').includes('upload_lidar_pdf') || String(req.path || '').includes('upload_sar_pdf')) {
@@ -381,35 +449,37 @@ const upload = multer({
     }
     return imageUploadFilter(req, file, cb)
   },
-})
+}))
 /** GLB / large 3D assets (default upload limit is too small for many bridge models). */
 const upload3d = multer({
   storage: uploadStorage,
-  limits: { fileSize: 150 * 1024 * 1024 },
+  limits: { fileSize: 150 * 1024 * 1024, files: 20 },
   fileFilter: asset3dUploadFilter,
 })
-const uploadPanoramaMem = multer({
+const uploadPanoramaMem = withContentCheck(multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 200 * 1024 * 1024 },
+  limits: { fileSize: 200 * 1024 * 1024, files: 1 },
   fileFilter: imageUploadFilter,
-})
-const uploadPanoramaMarkerImage = multer({
+}))
+const uploadPanoramaMarkerImage = withContentCheck(multer({
   storage: multer.diskStorage({
     destination: (req, _file, cb) => {
-      const stationId = String(req.params.stationId || '').trim()
-      const markerId = String(req.params.markerId || '').trim()
+      // URL params are decoded by Express ("..%2F" → "../"): only plain ids may reach the filesystem.
+      const stationId = safeSegment(req.params.stationId)
+      const markerId = safeSegment(req.params.markerId)
+      if (!stationId || !markerId) return cb(uploadRejected('Invalid station or marker id'))
       const dir = path.join(uploadRoot, 'panaroma_3d', stationId, 'markers', markerId)
       ensureDir(dir)
       cb(null, dir)
     },
     filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '') || '.jpg'
-      cb(null, `${Date.now()}-${Math.floor(Math.random() * 1e6)}${ext}`)
+      const ext = (path.extname(file.originalname || '').toLowerCase().match(/^\.(jpe?g|png|gif|webp|bmp)$/) || ['.jpg'])[0]
+      cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`)
     },
   }),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024, files: 10 },
   fileFilter: imageUploadFilter,
-})
+}))
 
 const uploadLasTemp = multer({
   dest: os.tmpdir(),
@@ -1009,15 +1079,32 @@ async function syncRegularScheduleNotifications(bridgeId, siId, { preMonth, post
   return created
 }
 
+function issueAccessToken(row, sessionId) {
+  const rawRole = String(row.user_role || '').trim()
+  const role = normalizeAppRole(rawRole)
+  return {
+    role,
+    token: signToken({ uid: row.uid, username: row.username, role, user_role: rawRole || role, sid: sessionId }),
+  }
+}
+
+function parseForceFlag(req) {
+  const forceRaw = req.body?.force ?? req.body?.force_login ?? req.query?.force
+  if (forceRaw === true || forceRaw === 1) return true
+  const s = String(forceRaw || '').trim().toLowerCase()
+  return s === '1' || s === 'true'
+}
+
 async function handleLogin(req, res) {
-  const username = (req.body?.username || '').trim()
-  const password = (req.body?.password || '').trim()
-  if (!username || !password) {
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : ''
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : ''
+  if (!username || !password || username.length > 100 || password.length > 256) {
     return res.status(400).json({ message: 'Username and password are required' })
   }
 
   const lock = getLoginLockStatus(req, username)
   if (lock.locked) {
+    auditLog('auth.login.locked', { username }, req, 'warn')
     res.setHeader('Retry-After', String(lock.retryAfterSec))
     return res.status(429).json({
       message: loginLockMessage(lock.retryAfterSec),
@@ -1032,8 +1119,11 @@ async function handleLogin(req, res) {
     [username]
   )
   const user = rows[0]
-  if (!user || !(await verifyPassword(user.pass, password))) {
+  // Unknown users still cost one bcrypt comparison (no timing oracle for valid usernames).
+  const passwordOk = user ? await verifyPassword(user.pass, password) : await burnPasswordCheck(password)
+  if (!user || !passwordOk) {
     const afterFail = recordLoginFailure(req, username)
+    auditLog('auth.login.failure', { username, locked: Boolean(afterFail.locked) }, req, 'warn')
     if (afterFail.locked) {
       res.setHeader('Retry-After', String(afterFail.retryAfterSec))
       return res.status(429).json({
@@ -1054,20 +1144,9 @@ async function handleLogin(req, res) {
 
   clearLoginFailures(req, username)
 
-  const forceRaw = req.body?.force ?? req.body?.force_login ?? req.query?.force
-  const forceLogin =
-    forceRaw === true ||
-    forceRaw === 1 ||
-    String(forceRaw || '')
-      .trim()
-      .toLowerCase() === '1' ||
-    String(forceRaw || '')
-      .trim()
-      .toLowerCase() === 'true'
-
   // Single active session: block a second login unless force=true (ends the other session).
   const existingSession = await getUserSessionRow(user.uid)
-  if (isSessionActive(existingSession) && !forceLogin) {
+  if (isSessionActive(existingSession) && !parseForceFlag(req)) {
     return res.status(409).json({
       message:
         'This user is already logged in on another tab or device. Logout there first, or use Force login.',
@@ -1076,28 +1155,22 @@ async function handleLogin(req, res) {
     })
   }
 
-  // Upgrade legacy MD5 hashes to bcrypt after a successful login.
+  // Upgrade legacy MD5 / low-cost bcrypt hashes after a successful login.
   if (await needsPasswordUpgrade(user.pass)) {
     try {
       const upgraded = await hashPassword(password)
       await pool.query('UPDATE users SET pass = ? WHERE uid = ?', [upgraded, user.uid])
     } catch (e) {
-      console.error('[auth] password upgrade failed:', e.message)
+      console.error('[auth] password upgrade failed:', e.code || 'error')
     }
   }
-  const sessionId = newSessionId()
-  await startUserSession(user.uid, { sessionId })
-  const rawRole = String(user.user_role || '').trim()
-  const role = normalizeAppRole(rawRole)
-  const token = signToken({
-    uid: user.uid,
-    username: user.username,
-    role,
-    user_role: rawRole || role,
-    sid: sessionId,
-  })
+  const session = await startUserSession(user.uid)
+  const { token, role } = issueAccessToken(user, session.sessionId)
+  setRefreshCookie(res, session.refreshToken)
+  auditLog('auth.login.success', { uid: user.uid, username: user.username, forced: isSessionActive(existingSession) }, req)
   return res.json({
     token,
+    expires_in: getJwtExpiresIn(),
     userid: user.uid,
     uid: user.uid,
     username: user.username,
@@ -1112,78 +1185,133 @@ router.post('/login', loginRequestLimit, optionalAuth, async (req, res) => {
   try {
     await handleLogin(req, res)
   } catch (e) {
-    console.error(e)
-    res.status(500).json({
-      message: 'Login failed',
-      code: e.code || 'UNKNOWN',
-    })
+    console.error('[auth] login error:', e.code || e.message)
+    res.status(500).json({ message: 'Login failed' })
   }
 })
 
 router.post('/login_con/check_login', loginRequestLimit, uploadNone, optionalAuth, async (req, res) => {
   try {
-    req.body = { ...req.body, username: req.body.username, password: req.body.password }
     await handleLogin(req, res)
   } catch (e) {
-    console.error(e)
-    res.status(500).json({
-      message: 'Login failed',
-      code: e.code || 'UNKNOWN',
-    })
+    console.error('[auth] login error:', e.code || e.message)
+    res.status(500).json({ message: 'Login failed' })
   }
 })
 
+/**
+ * Logout: ends the server-side session (access + refresh tokens stop working immediately)
+ * and clears the refresh cookie. Works with the bearer token, the cookie, or both.
+ */
 router.post('/logout', optionalAuth, async (req, res) => {
   try {
-    const uid = Number(req.user?.uid || 0)
-    const sid = String(req.user?.sid || '').trim()
-    if (uid) {
-      await clearUserSession(uid, sid || null)
+    const cookieToken = readRefreshCookie(req)
+    if (cookieToken && !isTrustedCookieRequest(req)) {
+      auditLog('csrf.blocked', { endpoint: 'logout' }, req, 'warn')
+      return res.status(403).json({ message: 'Forbidden' })
+    }
+    let uid = Number(req.user?.uid || 0)
+    let sid = String(req.user?.sid || '').trim()
+    if (cookieToken) {
+      const parsed = parseRefreshToken(cookieToken)
+      if (parsed && (!uid || uid === parsed.uid)) {
+        uid = parsed.uid
+        // Only revoke via cookie when the cookie proves possession of the live family.
+        const row = await getUserSessionRow(parsed.uid)
+        const rec = parseSessionRecord(row?.session_id)
+        if (rec?.v2 && rec.family === parsed.family) sid = sid || parsed.family
+      }
+    }
+    if (uid && sid) {
+      await clearUserSession(uid, sid)
+      auditLog('auth.logout', { uid }, req)
     }
   } catch (e) {
-    console.error('[auth] logout session clear:', e.message)
+    console.error('[auth] logout session clear:', e.code || e.message)
   }
+  clearRefreshCookie(res)
   return res.json({ success: true })
 })
 
-/** Sliding session: active clients exchange a still-valid JWT for a fresh one. */
 const refreshTokenLimit = createFixedWindowRateLimit({
   name: 'token-refresh',
   max: 60,
   windowMs: 60 * 1000,
-  keyFn: (req) => `${clientIp(req)}:${req.user?.uid || 0}`,
+  keyFn: (req) => clientIp(req),
   message: 'Too many session refresh requests. Please wait a minute.',
 })
 
-router.post('/auth/refresh', requireAuth, refreshTokenLimit, async (req, res) => {
+function refreshResponse(res, row, token) {
+  const role = normalizeAppRole(row.user_role)
+  return res.json({
+    token,
+    expires_in: getJwtExpiresIn(),
+    userid: row.uid,
+    uid: row.uid,
+    username: row.username,
+    userrole: role,
+    user_role: role,
+  })
+}
+
+/**
+ * Refresh: exchanges the HttpOnly refresh cookie for a new access token and a rotated cookie.
+ * Re-presenting an already-rotated cookie (outside a short multi-tab grace window) is treated as
+ * token theft: the whole session is revoked.
+ * Sessions created before this release (no cookie) may refresh once with their still-valid bearer
+ * token; that upgrades them to a cookie-bound session.
+ */
+router.post('/auth/refresh', refreshTokenLimit, async (req, res) => {
   try {
-    const row = await attachDbUserRole(req)
-    if (!row) {
-      return res.status(401).json({ message: 'User inactive or not found' })
+    const cookieToken = readRefreshCookie(req)
+    if (cookieToken) {
+      if (!isTrustedCookieRequest(req)) {
+        auditLog('csrf.blocked', { endpoint: 'refresh' }, req, 'warn')
+        return res.status(403).json({ message: 'Forbidden' })
+      }
+      const result = await rotateRefreshToken(cookieToken)
+      if (result.status === 'reuse') {
+        auditLog('auth.refresh.reuse_detected', { uid: result.uid, sessionRevoked: true }, req, 'critical')
+        clearRefreshCookie(res)
+        return res.status(401).json({ message: 'Session ended. Please login again.', code: 'SESSION_INVALID' })
+      }
+      if (result.status !== 'ok' && result.status !== 'grace') {
+        clearRefreshCookie(res)
+        return res.status(401).json({ message: 'Session ended. Please login again.', code: 'SESSION_INVALID' })
+      }
+      const row = await loadActiveDbUser(result.uid)
+      if (!row) {
+        await clearUserSession(result.uid)
+        clearRefreshCookie(res)
+        return res.status(401).json({ message: 'User inactive or not found', code: 'SESSION_INVALID' })
+      }
+      if (result.status === 'ok') setRefreshCookie(res, result.refreshToken)
+      const { token } = issueAccessToken(row, result.sessionId)
+      return refreshResponse(res, row, token)
     }
-    const sid = String(req.user?.sid || '').trim()
-    if (sid) {
-      await touchUserSession(row.uid, sid)
-    }
-    const role = normalizeAppRole(row.user_role)
-    const rawRole = String(row.user_role || '').trim()
-    const token = signToken({
-      uid: row.uid,
-      username: row.username,
-      role,
-      user_role: rawRole || role,
-      sid,
-    })
-    return res.json({
-      token,
-      userid: row.uid,
-      uid: row.uid,
-      username: row.username,
-      userrole: role,
-      user_role: role,
+
+    // Legacy bearer-only session (pre-cookie release).
+    return requireAuth(req, res, async () => {
+      try {
+        const row = await attachDbUserRole(req)
+        if (!row) return res.status(401).json({ message: 'User inactive or not found' })
+        const sid = String(req.user?.sid || '').trim()
+        const upgraded = await upgradeLegacySession(row.uid, sid)
+        if (!upgraded) {
+          // Cookie-bound sessions must present the cookie — a stolen access token cannot extend itself.
+          auditLog('auth.refresh.denied', { reason: 'cookie_required' }, req, 'warn')
+          return res.status(401).json({ message: 'Session ended. Please login again.', code: 'SESSION_INVALID' })
+        }
+        setRefreshCookie(res, upgraded.refreshToken)
+        const { token } = issueAccessToken(row, upgraded.sessionId)
+        return refreshResponse(res, row, token)
+      } catch (e) {
+        console.error('[auth] refresh (legacy):', e.code || e.message)
+        return res.status(500).json({ message: 'Session refresh failed' })
+      }
     })
   } catch (e) {
-    console.error('[auth] refresh:', e.message)
+    console.error('[auth] refresh:', e.code || e.message)
     return res.status(500).json({ message: 'Session refresh failed' })
   }
 })
@@ -1195,10 +1323,10 @@ router.post(
   async (req, res) => {
     try {
       const { old_pwd: oldPwd, new_pwd: newPwd, confirm_pwd: confirmPwd } = req.body || {}
-      if (!oldPwd || !newPwd || newPwd !== confirmPwd) {
+      if (typeof oldPwd !== 'string' || typeof newPwd !== 'string' || !oldPwd || !newPwd || newPwd !== confirmPwd) {
         return res.status(400).json({ message: 'Invalid password fields' })
       }
-      const policy = assertPasswordPolicy(newPwd)
+      const policy = assertPasswordPolicy(newPwd, { username: req.user?.username })
       if (!policy.ok) return res.status(400).json({ message: policy.message })
       const uid = req.user.uid
       const lock = getPasswordChangeLockStatus(req, uid)
@@ -1210,10 +1338,11 @@ router.post(
           locked: true,
         })
       }
-      const [rows] = await pool.query('SELECT pass FROM users WHERE uid = ? LIMIT 1', [uid])
+      const [rows] = await pool.query('SELECT uid, username, user_role, pass FROM users WHERE uid = ? LIMIT 1', [uid])
       const u = rows[0]
       if (!u || !(await verifyPassword(u.pass, oldPwd))) {
         const afterFail = recordPasswordChangeFailure(req, uid)
+        auditLog('auth.password_change.failure', { locked: Boolean(afterFail.locked) }, req, 'warn')
         if (afterFail.locked) {
           res.setHeader('Retry-After', String(afterFail.retryAfterSec))
           return res.status(429).json({
@@ -1230,9 +1359,14 @@ router.post(
       const hashed = await hashPassword(newPwd)
       await pool.query('UPDATE users SET pass = ? WHERE uid = ?', [hashed, uid])
       clearPasswordChangeFailures(uid)
-      res.json({ success: true, message: 'Password changed successfully' })
+      // New session family: every other token / refresh cookie for this user stops working.
+      const session = await startUserSession(uid)
+      const { token } = issueAccessToken(u, session.sessionId)
+      setRefreshCookie(res, session.refreshToken)
+      auditLog('auth.password_change.success', { sessionsRevoked: true }, req)
+      res.json({ success: true, message: 'Password changed successfully', token, expires_in: getJwtExpiresIn() })
     } catch (e) {
-      console.error(e)
+      console.error('[auth] change password:', e.code || e.message)
       res.status(500).json({ message: 'Could not change password' })
     }
   }
@@ -1257,23 +1391,75 @@ const USER_SELF_WRITABLE = new Set([
   'sign',
 ])
 
+const USER_ID_RE = /^\d{1,10}$/
+
+function parseUserId(raw) {
+  const s = String(raw ?? '').trim()
+  return USER_ID_RE.test(s) ? Number(s) : 0
+}
+
+async function countActiveSuperAdmins() {
+  const [rows] = await pool.query(
+    `SELECT COUNT(*) AS c FROM users WHERE user_role = 'Super Admin' AND user_status = 'Active'`
+  )
+  return Number(rows[0]?.c || 0)
+}
+
+/** Self or a user administrator; returns the actor's DB row or sends 403. */
+async function assertSelfOrUserAdmin(req, res, targetId) {
+  const dbUser = await attachDbUserRole(req)
+  if (!dbUser) {
+    res.status(403).json({ message: 'Forbidden' })
+    return null
+  }
+  if (!isUserAdminDbRole(dbUser.user_role) && targetId !== Number(dbUser.uid)) {
+    auditLog('authz.denied', { action: 'user.read_other', target: targetId }, req, 'warn')
+    res.status(403).json({ message: 'Forbidden' })
+    return null
+  }
+  return dbUser
+}
+
+const USER_LIST_STATUSES = new Set(['Active', 'In-Active', 'Inactive'])
+
+/** The users.user_status ENUM spells "inactive" differently across environments — read it once. */
+let _inactiveStatusValue = null
+async function inactiveUserStatus() {
+  if (_inactiveStatusValue) return _inactiveStatusValue
+  try {
+    const [rows] = await pool.query(
+      `SELECT COLUMN_TYPE AS t FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'user_status' LIMIT 1`
+    )
+    const values = String(rows[0]?.t || '').match(/'([^']*)'/g)?.map((v) => v.slice(1, -1)) || []
+    _inactiveStatusValue = values.find((v) => /^in-?active$/i.test(v)) || 'Inactive'
+  } catch {
+    _inactiveStatusValue = 'Inactive'
+  }
+  return _inactiveStatusValue
+}
+
+function isInactiveStatus(v) {
+  return /^in-?active$/i.test(String(v ?? '').trim())
+}
+
 router.get('/users', requireUserAdmin, async (req, res) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1)
+    const page = Math.min(10_000, Math.max(1, parseInt(req.query.page, 10) || 1))
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10))
     const offset = (page - 1) * limit
-    const search = (req.query.search || '').trim()
-    const status = (req.query.status || '').trim()
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : ''
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : ''
     const params = []
     let where = '1=1'
-    if (status) {
+    if (status && USER_LIST_STATUSES.has(status)) {
       where += ' AND user_status = ?'
-      params.push(status)
+      params.push(isInactiveStatus(status) ? await inactiveUserStatus() : status)
     }
     if (search) {
       where +=
         ' AND (username LIKE ? OR first_name LIKE ? OR last_name LIKE ? OR email LIKE ? OR phone_number LIKE ?)'
-      const q = `%${search}%`
+      const q = `%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
       params.push(q, q, q, q, q)
     }
     const [countRows] = await pool.query(`SELECT COUNT(*) AS c FROM users WHERE ${where}`, params)
@@ -1291,29 +1477,25 @@ router.get('/users', requireUserAdmin, async (req, res) => {
       totalPages: Math.ceil(total / limit) || 1,
     })
   } catch (e) {
-    console.error(e)
+    console.error('[users] list:', e.code || e.message)
     res.status(500).json({ message: 'Failed to list users' })
   }
 })
 
 router.get('/users/:userId', requireAuth, async (req, res) => {
   try {
-    const targetId = Number(req.params.userId || 0)
-    const selfId = Number(req.user?.uid || 0)
-    const dbUser = await attachDbUserRole(req)
-    if (!dbUser) return res.status(403).json({ message: 'Forbidden' })
-    if (!isAdminOrBmcRole(dbUser.user_role) && targetId !== selfId) {
-      return res.status(403).json({ message: 'Forbidden' })
-    }
+    const targetId = parseUserId(req.params.userId)
+    if (!targetId) return res.status(400).json({ message: 'Invalid user id' })
+    if (!(await assertSelfOrUserAdmin(req, res, targetId))) return
     const [rows] = await pool.query(
       `SELECT uid, username, first_name, last_name, email, phone_number, address, state_id, user_role, user_status, sign
        FROM users WHERE uid = ? LIMIT 1`,
-      [req.params.userId]
+      [targetId]
     )
     if (!rows[0]) return res.status(404).json({ message: 'User not found' })
     res.json(stripPassword(rows[0]))
   } catch (e) {
-    console.error(e)
+    console.error('[users] get:', e.code || e.message)
     res.status(500).json({ message: 'Failed to load user' })
   }
 })
@@ -1321,35 +1503,48 @@ router.get('/users/:userId', requireAuth, async (req, res) => {
 router.post('/users', requireUserAdmin, async (req, res) => {
   try {
     const b = req.body || {}
-    if (!b.username || (!b.pass && !b.password)) {
+    const username = typeof b.username === 'string' ? b.username.trim() : ''
+    const plain = typeof (b.pass ?? b.password) === 'string' ? b.pass ?? b.password : ''
+    if (!username || !plain) {
       return res.status(400).json({ message: 'username and password required' })
     }
-    const plain = b.pass || b.password
-    const policy = assertPasswordPolicy(plain)
+    if (!/^[A-Za-z0-9._@ -]{3,50}$/.test(username)) {
+      return res.status(400).json({ message: 'Username must be 3–50 characters (letters, numbers, space, . _ @ -)' })
+    }
+    const policy = assertPasswordPolicy(plain, { username })
     if (!policy.ok) return res.status(400).json({ message: policy.message })
-    const hashed = await hashPassword(plain)
     // Whitelist ENUM roles; "Admin" / "Site Engineer" both store as Site Engineer.
     const role = coerceDbUserRole(b.user_role, DEFAULT_DB_USER_ROLE)
-    const status = String(b.user_status || b.status || 'Active').trim() === 'Inactive' ? 'Inactive' : 'Active'
+    if (role === 'Super Admin' && !isSuperAdminDbRole(req.user?.user_role)) {
+      auditLog('authz.denied', { action: 'user.create_super_admin' }, req, 'warn')
+      return res.status(403).json({ message: 'Only a Super Admin can create Super Admin accounts' })
+    }
+    const email = typeof b.email === 'string' ? b.email.trim().slice(0, 100) : ''
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ message: 'Invalid email address' })
+    }
+    const hashed = await hashPassword(plain)
+    const status = isInactiveStatus(b.user_status || b.status) ? await inactiveUserStatus() : 'Active'
     const [r] = await pool.query(
       `INSERT INTO users (username, pass, first_name, last_name, email, phone_number, address, state_id, user_role, user_status)
        VALUES (?,?,?,?,?,?,?,?,?,?)`,
       [
-        b.username.trim(),
+        username,
         hashed,
-        b.first_name || b.firstName || '',
-        b.last_name || b.lastName || '',
-        b.email || '',
-        b.phone_number || b.phoneNumber || '',
-        b.address || '',
-        b.state_id || null,
+        String(b.first_name || b.firstName || '').slice(0, 20),
+        String(b.last_name || b.lastName || '').slice(0, 20),
+        email,
+        String(b.phone_number || b.phoneNumber || '').slice(0, 12),
+        String(b.address || '').slice(0, 255),
+        Number.isSafeInteger(Number(b.state_id)) ? Number(b.state_id) : null,
         role,
         status,
       ]
     )
+    auditLog('admin.user.create', { target: r.insertId, role, status }, req)
     res.status(201).json({ uid: r.insertId, id: r.insertId, user_role: role })
   } catch (e) {
-    console.error(e)
+    console.error('[users] create:', e.code || e.message)
     if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ message: 'Username already exists' })
     res.status(500).json({ message: 'Failed to create user' })
   }
@@ -1357,18 +1552,33 @@ router.post('/users', requireUserAdmin, async (req, res) => {
 
 router.put('/users/:userId', requireAuth, async (req, res) => {
   try {
-    const id = Number(req.params.userId || 0)
+    const id = parseUserId(req.params.userId)
+    if (!id) return res.status(400).json({ message: 'Invalid user id' })
     const selfId = Number(req.user?.uid || 0)
-    // Prefer DB role over JWT claims.
+    // Authoritative role from MySQL, never from JWT claims.
     const dbUser = await attachDbUserRole(req)
     if (!dbUser) return res.status(403).json({ message: 'Forbidden' })
-    const admin = isAdminOrBmcRole(dbUser.user_role)
+    const admin = isUserAdminDbRole(dbUser.user_role)
+    const actorIsSuper = isSuperAdminDbRole(dbUser.user_role)
     if (!admin && id !== selfId) {
+      auditLog('authz.denied', { action: 'user.update_other', target: id }, req, 'warn')
       return res.status(403).json({ message: 'Forbidden' })
     }
+    const [targetRows] = await pool.query(
+      'SELECT uid, username, state_id, user_role, user_status FROM users WHERE uid = ? LIMIT 1',
+      [id]
+    )
+    const target = targetRows[0]
+    if (!target) return res.status(404).json({ message: 'User not found' })
+    const targetIsSuper = isSuperAdminDbRole(target.user_role)
+
     const b = req.body || {}
     const fields = []
     const vals = []
+    const nextRole = b.user_role !== undefined ? coerceDbUserRole(b.user_role) : undefined
+    const rawStatus = b.user_status ?? b.status
+    const nextStatus =
+      rawStatus === undefined ? undefined : isInactiveStatus(rawStatus) ? await inactiveUserStatus() : 'Active'
     const map = {
       username: b.username,
       first_name: b.first_name ?? b.firstName,
@@ -1377,87 +1587,143 @@ router.put('/users/:userId', requireAuth, async (req, res) => {
       phone_number: b.phone_number ?? b.phoneNumber,
       address: b.address,
       state_id: b.state_id,
-      user_role: b.user_role !== undefined ? coerceDbUserRole(b.user_role) : undefined,
-      user_status: b.user_status ?? b.status,
+      user_role: nextRole,
+      user_status: nextStatus,
       sign: b.sign,
     }
     let privilegedAttempt = false
     for (const [k, v] of Object.entries(map)) {
       if (v === undefined || !USER_WRITABLE.has(k)) continue
       if (!admin && !USER_SELF_WRITABLE.has(k)) {
-        privilegedAttempt = true
+        // Unchanged values echoed back by the profile form are fine; changes are not.
+        if (String(v ?? '') !== String(target[k] ?? '')) privilegedAttempt = true
         continue
       }
+      if (typeof v === 'object' && v !== null) return res.status(400).json({ message: `Invalid ${k}` })
       fields.push(`${k} = ?`)
       vals.push(v)
     }
-    // Password reset via this endpoint is admin-only; users use /login_con/change_password.
-    if (b.pass || b.password) {
-      if (!admin) {
-        return res.status(403).json({ message: 'Forbidden' })
+    const passwordReset = b.pass || b.password
+    if (passwordReset && !admin) privilegedAttempt = true
+    if (privilegedAttempt && !admin) {
+      auditLog('authz.denied', { action: 'user.self_escalation', target: id }, req, 'warn')
+      return res.status(403).json({ message: 'Forbidden' })
+    }
+
+    const roleChanging = nextRole !== undefined && nextRole !== target.user_role
+    const statusChanging = nextStatus !== undefined && nextStatus !== target.user_status
+    if (admin) {
+      // Only a Super Admin may touch a Super Admin account or grant that role.
+      if ((targetIsSuper || nextRole === 'Super Admin') && !actorIsSuper && (roleChanging || id !== selfId || passwordReset)) {
+        auditLog('authz.denied', { action: 'user.modify_super_admin', target: id }, req, 'warn')
+        return res.status(403).json({ message: 'Only a Super Admin can modify Super Admin accounts' })
       }
-      const policy = assertPasswordPolicy(b.pass || b.password)
+      if (id === selfId && (roleChanging || statusChanging)) {
+        return res.status(400).json({ message: 'You cannot change your own role or status' })
+      }
+      if (targetIsSuper && (roleChanging || isInactiveStatus(nextStatus)) && (await countActiveSuperAdmins()) <= 1) {
+        return res.status(400).json({ message: 'At least one active Super Admin must remain' })
+      }
+    }
+
+    if (passwordReset) {
+      const policy = assertPasswordPolicy(String(passwordReset), { username: target.username })
       if (!policy.ok) return res.status(400).json({ message: policy.message })
       fields.push('pass = ?')
-      vals.push(await hashPassword(b.pass || b.password))
-    }
-    if (privilegedAttempt && !admin) {
-      return res.status(403).json({ message: 'Forbidden' })
+      vals.push(await hashPassword(String(passwordReset)))
     }
     if (!fields.length) return res.json({ success: true })
     vals.push(id)
     await pool.query(`UPDATE users SET ${fields.join(', ')} WHERE uid = ?`, vals)
+    // Credentials / privileges changed by someone else → end that user's sessions.
+    if ((passwordReset || roleChanging || statusChanging) && id !== selfId) {
+      await clearUserSession(id)
+    }
+    if (admin && id !== selfId) {
+      auditLog(
+        'admin.user.update',
+        {
+          target: id,
+          fields: fields.map((f) => f.split(' ')[0]).filter((f) => f !== 'pass'),
+          resetLogin: Boolean(passwordReset),
+          roleFrom: roleChanging ? target.user_role : undefined,
+          roleTo: roleChanging ? nextRole : undefined,
+          statusTo: statusChanging ? nextStatus : undefined,
+        },
+        req,
+        roleChanging || passwordReset ? 'warn' : 'info'
+      )
+    }
     res.json({ success: true })
   } catch (e) {
-    console.error(e)
+    console.error('[users] update:', e.code || e.message)
+    if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ message: 'Username already exists' })
     res.status(500).json({ message: 'Failed to update user' })
   }
 })
 
 router.delete('/users/:userId', requireUserAdmin, async (req, res) => {
   try {
-    await pool.query('DELETE FROM users WHERE uid = ?', [req.params.userId])
+    const id = parseUserId(req.params.userId)
+    if (!id) return res.status(400).json({ message: 'Invalid user id' })
+    if (id === Number(req.user?.uid)) {
+      return res.status(400).json({ message: 'You cannot delete your own account' })
+    }
+    const [rows] = await pool.query('SELECT uid, user_role, user_status FROM users WHERE uid = ? LIMIT 1', [id])
+    const target = rows[0]
+    if (!target) return res.status(404).json({ message: 'User not found' })
+    if (isSuperAdminDbRole(target.user_role)) {
+      if (!isSuperAdminDbRole(req.user?.user_role)) {
+        auditLog('authz.denied', { action: 'user.delete_super_admin', target: id }, req, 'warn')
+        return res.status(403).json({ message: 'Only a Super Admin can delete Super Admin accounts' })
+      }
+      if (target.user_status === 'Active' && (await countActiveSuperAdmins()) <= 1) {
+        return res.status(400).json({ message: 'At least one active Super Admin must remain' })
+      }
+    }
+    await pool.query('DELETE FROM users WHERE uid = ?', [id])
+    auditLog('admin.user.delete', { target: id, role: target.user_role }, req, 'warn')
     res.json({ success: true })
   } catch (e) {
-    console.error(e)
+    console.error('[users] delete:', e.code || e.message)
     res.status(500).json({ message: 'Failed to delete user' })
   }
 })
 
 router.post('/users/:userId/signature', requireAuth, upload.single('sign'), async (req, res) => {
   try {
-    const targetId = Number(req.params.userId || 0)
-    const selfId = Number(req.user?.uid || 0)
-    const dbUser = await attachDbUserRole(req)
-    if (!dbUser) return res.status(403).json({ message: 'Forbidden' })
-    if (!isAdminOrBmcRole(dbUser.user_role) && targetId !== selfId) {
-      return res.status(403).json({ message: 'Forbidden' })
+    const targetId = parseUserId(req.params.userId)
+    if (!targetId) return res.status(400).json({ message: 'Invalid user id' })
+    if (!(await assertSelfOrUserAdmin(req, res, targetId))) {
+      if (req.file?.path) fs.unlink(req.file.path, () => {})
+      return
     }
     if (!req.file) return res.status(400).json({ message: 'No signature file uploaded' })
     await mirrorUploadRelPath(`upload/sign/${req.file.filename}`, uploadRoot)
-    await pool.query('UPDATE users SET sign = ? WHERE uid = ?', [req.file.filename, req.params.userId])
+    await pool.query('UPDATE users SET sign = ? WHERE uid = ?', [req.file.filename, targetId])
+    auditLog('user.signature.update', { target: targetId }, req)
     res.json({ success: true, filename: req.file.filename })
   } catch (e) {
+    console.error('[users] signature upload:', e.code || e.message)
     res.status(500).json({ message: 'Failed to upload signature' })
   }
 })
 
 router.get('/users/:userId/signature/download', requireAuth, async (req, res) => {
   try {
-    const targetId = Number(req.params.userId || 0)
-    const selfId = Number(req.user?.uid || 0)
-    const dbUser = await attachDbUserRole(req)
-    if (!dbUser) return res.status(403).json({ message: 'Forbidden' })
-    if (!isAdminOrBmcRole(dbUser.user_role) && targetId !== selfId) {
-      return res.status(403).json({ message: 'Forbidden' })
-    }
-    const [rows] = await pool.query('SELECT sign FROM users WHERE uid = ? LIMIT 1', [req.params.userId])
-    const file = rows[0]?.sign
-    if (!file) return res.status(404).json({ message: 'No signature file' })
+    const targetId = parseUserId(req.params.userId)
+    if (!targetId) return res.status(400).json({ message: 'Invalid user id' })
+    if (!(await assertSelfOrUserAdmin(req, res, targetId))) return
+    const [rows] = await pool.query('SELECT sign FROM users WHERE uid = ? LIMIT 1', [targetId])
+    const file = path.basename(String(rows[0]?.sign || ''))
+    if (!file || file === '.' || file === '..') return res.status(404).json({ message: 'No signature file' })
     const filePath = path.join(uploadRoot, 'sign', file)
-    if (!fs.existsSync(filePath)) return res.status(404).json({ message: 'File not found' })
-    res.download(filePath)
+    if (fs.existsSync(filePath)) return res.download(filePath)
+    const key = `upload/sign/${file}`
+    if (isStorageEnabled() && (await objectExists(key)) && (await pipeBucketObjectToResponse(res, key))) return
+    return res.status(404).json({ message: 'File not found' })
   } catch (e) {
+    console.error('[users] signature download:', e.code || e.message)
     res.status(500).json({ message: 'Failed to download signature' })
   }
 })
@@ -1851,6 +2117,7 @@ router.post('/bridge/span_arrangment/:bridgeId', optionalAuth, async (req, res) 
 router.post('/bridges', optionalAuth, async (req, res) => {
   try {
     const b = normalizeBridgePayload(req.body || {})
+    applyWorkflowFieldGuard('bridge', b, { isReviewer: isReviewerDbRole(req.user?.user_role), req })
     const [metaRows] = await pool.query(
       `SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT, DATA_TYPE, COLUMN_TYPE
        FROM information_schema.COLUMNS
@@ -1983,6 +2250,7 @@ router.put('/bridges/:bridgeId', optionalAuth, async (req, res) => {
       b.bmc_status = 'No'
       delete b.bmcStatus
     }
+    applyWorkflowFieldGuard('bridge', b, { isReviewer: isReviewerDbRole(req.user?.user_role), req })
     const fields = []
     const vals = []
     for (const k of Object.keys(b)) {
@@ -2010,7 +2278,22 @@ router.put('/bridges/:bridgeId', optionalAuth, async (req, res) => {
 
 router.delete('/bridges/:bridgeId', requireAuth, async (req, res) => {
   try {
-    await pool.query('DELETE FROM bridge WHERE bridge_id = ?', [req.params.bridgeId])
+    const bridgeId = /^\d{1,10}$/.test(String(req.params.bridgeId)) ? Number(req.params.bridgeId) : 0
+    if (!bridgeId) return res.status(400).json({ message: 'Invalid bridge id' })
+    const role = req.user?.user_role
+    if (!isBmsDbRole(role)) {
+      auditLog('authz.denied', { action: 'bridge.delete', target: bridgeId }, req, 'warn')
+      return res.status(403).json({ message: 'Forbidden' })
+    }
+    const [rows] = await pool.query('SELECT bridge_id, bmc_status FROM bridge WHERE bridge_id = ? LIMIT 1', [bridgeId])
+    if (!rows[0]) return res.status(404).json({ message: 'Bridge not found' })
+    // Approved inventory can only be removed by a Super Admin (UI hides delete for approved bridges).
+    if (String(rows[0].bmc_status || '') === 'Approved' && !isSuperAdminDbRole(role)) {
+      auditLog('authz.denied', { action: 'bridge.delete_approved', target: bridgeId }, req, 'warn')
+      return res.status(403).json({ message: 'Approved bridges can only be deleted by a Super Admin' })
+    }
+    await pool.query('DELETE FROM bridge WHERE bridge_id = ?', [bridgeId])
+    auditLog('bridge.delete', { target: bridgeId }, req, 'warn')
     res.json({ success: true })
   } catch (e) {
     console.error(e)
@@ -2018,9 +2301,10 @@ router.delete('/bridges/:bridgeId', requireAuth, async (req, res) => {
   }
 })
 
-router.post('/bridges/:bridgeId/approve', requireAuth, async (req, res) => {
+router.post('/bridges/:bridgeId/approve', requireReviewer, async (req, res) => {
   try {
     await applyBridgeBmcDecision(pool, req.params.bridgeId, 'approved', req.user?.uid || 0)
+    auditLog('workflow.bridge.approve', { target: Number(req.params.bridgeId) || null }, req)
     res.json({ success: true })
   } catch (e) {
     console.error(e)
@@ -2028,11 +2312,12 @@ router.post('/bridges/:bridgeId/approve', requireAuth, async (req, res) => {
   }
 })
 
-router.post('/bridges/:bridgeId/reject', requireAuth, async (req, res) => {
+router.post('/bridges/:bridgeId/reject', requireReviewer, async (req, res) => {
   try {
     const bridgeId = req.params.bridgeId
-    const comment = String(req.body?.comment || '').trim()
+    const comment = String(req.body?.comment || '').trim().slice(0, 2000)
     await applyBridgeBmcDecision(pool, bridgeId, 'rejected', req.user?.uid || 0)
+    auditLog('workflow.bridge.reject', { target: Number(bridgeId) || null }, req)
     if (comment) {
       try {
         // Ensure table has AUTO_INCREMENT on rejection_id before INSERT
@@ -2057,9 +2342,10 @@ router.post('/bridges/:bridgeId/reject', requireAuth, async (req, res) => {
 })
 
 /** Explicit archive — sets bridge.status = Closed (leaves active inventory queues). */
-router.post('/bridges/:bridgeId/close', requireAuth, async (req, res) => {
+router.post('/bridges/:bridgeId/close', requireReviewer, async (req, res) => {
   try {
     await closeBridgeInventory(pool, req.params.bridgeId, req.user?.uid || 0)
+    auditLog('workflow.bridge.close', { target: Number(req.params.bridgeId) || null }, req)
     res.json({ success: true })
   } catch (e) {
     console.error(e)
@@ -2274,9 +2560,13 @@ router.get('/bmc/bridge/index/:status', async (req, res) => {
     } else if (s === 'rejected') {
       where = `LOWER(TRIM(b.bmc_status)) = 'rejected' AND LOWER(TRIM(b.status)) = 'pending'`
     }
+    const inspectionIdCol = await getInspectionIdColumn()
     const [rows] = await pool.query(
       `SELECT b.*, s.state_name, s.state_code,
               brc.comment AS rejection_comment, brc.comment_on AS rejection_date,
+              li.\`${inspectionIdCol}\` AS latest_bridge_inspection_id,
+              li.status AS latest_inspection_status,
+              li.bmc_inspection_status AS latest_bmc_inspection_status,
               sreg.si_id AS schedule_regular_si_id,
               sreg.status AS schedule_regular_status,
               sreg.updated_on AS schedule_regular_at,
@@ -2286,6 +2576,15 @@ router.get('/bmc/bridge/index/:status', async (req, res) => {
        FROM bridge b
        LEFT JOIN state s ON s.state_id = b.state_id
        ${latestBridgeRejectionJoinSql()}
+       LEFT JOIN (
+         SELECT i1.*
+         FROM bridge_inspection i1
+         INNER JOIN (
+           SELECT bridge_id, MAX(\`${inspectionIdCol}\`) AS mx_id
+           FROM bridge_inspection
+           GROUP BY bridge_id
+         ) imx ON imx.bridge_id = i1.bridge_id AND imx.mx_id = i1.\`${inspectionIdCol}\`
+       ) li ON li.bridge_id = b.bridge_id
        LEFT JOIN (
          SELECT si1.*
          FROM schedule_inspecion si1
@@ -3605,7 +3904,7 @@ router.post('/index.php/bmc/boq/save_repair_methodology', requireAuth, async (re
   }
 })
 
-router.post('/inspections/:inspectionId/approve', requireAuth, async (req, res) => {
+router.post('/inspections/:inspectionId/approve', requireReviewer, async (req, res) => {
   try {
     const id = Number(req.params.inspectionId || 0)
     if (!id) return res.status(400).json({ success: false, message: 'Invalid inspection id' })
@@ -3625,6 +3924,7 @@ router.post('/inspections/:inspectionId/approve', requireAuth, async (req, res) 
        WHERE bridge_inspection_id = ?`,
       [req.user?.uid || 0, id]
     )
+    auditLog('workflow.inspection.approve', { target: id }, req)
     res.json({ success: true })
   } catch (e) {
     res.status(500).json({ message: e.message })
@@ -3654,7 +3954,7 @@ router.post('/inspections/:inspectionId/send_for_approval', requireAuth, async (
   }
 })
 
-router.post('/bmc/inspection/reject/:inspectionId', requireAuth, async (req, res) => {
+router.post('/bmc/inspection/reject/:inspectionId', requireReviewer, async (req, res) => {
   try {
     const id = Number(req.params.inspectionId || 0)
     if (!id) return res.status(400).json({ success: false, message: 'Invalid inspection id' })
@@ -3694,6 +3994,7 @@ router.post('/bmc/inspection/reject/:inspectionId', requireAuth, async (req, res
     } catch {
       // ignore if table/columns missing
     }
+    auditLog('workflow.inspection.reject', { target: id }, req)
     res.json({ success: true })
   } catch (e) {
     res.status(500).json({ message: e.message })
@@ -3701,7 +4002,7 @@ router.post('/bmc/inspection/reject/:inspectionId', requireAuth, async (req, res
 })
 
 // Legacy PHP route compatibility: bmc/Inspection::confirm_by_bmc
-router.post('/bmc/inspection/confirm_by_bmc', requireAuth, async (req, res) => {
+router.post('/bmc/inspection/confirm_by_bmc', requireReviewer, async (req, res) => {
   try {
     const id = Number(req.body?.bridge_inspection_id || 0)
     const status = String(req.body?.bmc_inspection_status || '').trim()
@@ -7444,7 +7745,7 @@ router.get('/inspection/structure_data/:bridgeId', async (req, res) => {
 
 router.post('/inspections', requireAuth, async (req, res) => {
   try {
-    const raw = req.body || {}
+    const raw = { ...(req.body || {}) }
     const bridgeId = Number(raw.bridge_id || raw.bridgeId)
     if (!bridgeId) return res.status(400).json({ success: false, message: 'bridge_id is required' })
 
@@ -7461,6 +7762,11 @@ router.post('/inspections', requireAuth, async (req, res) => {
     const tpl = tplRows[0] || {}
     delete tpl.bridge_inspection_id
 
+    if (!isReviewerDbRole(req.user?.user_role)) {
+      // Camel-case aliases feed the same workflow columns below — guard them too.
+      for (const k of ['bmcInspectionStatus', 'bmcUser']) delete raw[k]
+      applyWorkflowFieldGuard('bridge_inspection', raw, { isReviewer: false, req })
+    }
     const fromClient = Object.fromEntries(Object.entries(raw).filter(([k]) => allowedCols.has(k)))
     const payload = {
       ...tpl,
@@ -7573,6 +7879,7 @@ router.put('/inspections/:id', requireAuth, async (req, res) => {
     const typeByCol = new Map(metaRows.map((r) => [r.COLUMN_NAME, String(r.DATA_TYPE || '').toLowerCase()]))
 
     const patch = Object.fromEntries(Object.entries(raw).filter(([k]) => allowed.has(k)))
+    applyWorkflowFieldGuard('bridge_inspection', patch, { isReviewer: isReviewerDbRole(req.user?.user_role), req })
     coerceStructureDataBridgePatch(patch, allowed)
     for (const [k, v] of Object.entries(patch)) {
       if (v === '') {
@@ -7620,6 +7927,24 @@ router.get('/bridge/schedule_inspecion/:bridgeId', requireAuth, async (req, res)
   }
 })
 
+/** Whether a new Pre/Post or Adhoc schedule may be created for this bridge. */
+router.get('/bridge/schedule-gate/:bridgeId', requireAuth, async (req, res) => {
+  try {
+    const bridgeId = Number(req.params.bridgeId)
+    if (!bridgeId) return res.status(400).json({ success: false, message: 'Invalid bridgeId' })
+    const gate = await getBridgeScheduleGate(pool, bridgeId, getInspectionIdColumn)
+    res.json({
+      success: true,
+      allowed: gate.allowed,
+      reason: gate.reason,
+      latest: gate.latest,
+      schedules: gate.schedules || null,
+    })
+  } catch (e) {
+    res.status(500).json({ success: false, message: e.message })
+  }
+})
+
 router.get('/bridge/schedule_adhoc_inspecion/:bridgeId', requireAuth, async (req, res) => {
   try {
     const bridgeId = Number(req.params.bridgeId)
@@ -7637,6 +7962,10 @@ router.post('/bridge/schedule_inspecion/:bridgeId', requireAuth, async (req, res
   try {
     const bridgeId = Number(req.params.bridgeId)
     if (!bridgeId) return res.status(400).json({ message: 'Invalid bridgeId' })
+    const gate = await getBridgeScheduleGate(pool, bridgeId, getInspectionIdColumn)
+    if (!gate.allowed) {
+      return res.status(409).json({ success: false, message: gate.reason || 'Schedule blocked' })
+    }
     const b = req.body || {}
     const preMonth = b.pre_month || b.preMonth || ''
     const postMonth = b.post_month || b.postMonth || ''
@@ -7691,6 +8020,10 @@ router.post('/bridge/schedule_adhoc_inspecion/:bridgeId', requireAuth, async (re
   try {
     const bridgeId = Number(req.params.bridgeId)
     if (!bridgeId) return res.status(400).json({ message: 'Invalid bridgeId' })
+    const gate = await getBridgeScheduleGate(pool, bridgeId, getInspectionIdColumn)
+    if (!gate.allowed) {
+      return res.status(409).json({ success: false, message: gate.reason || 'Schedule blocked' })
+    }
     const b = req.body || {}
     const adhocDateRaw =
       b.adhoc_inspecion_date || b.adhocInspectionDate || b.start_date || b.startDate || ''
@@ -9360,8 +9693,14 @@ router.get('/api/storage/status', optionalAuth, (_req, res) => {
 
 router.get('/api/files/presign', optionalAuth, async (req, res) => {
   try {
-    const key = toObjectKey(req.query?.key || req.query?.path || '')
+    const rawKey = typeof (req.query?.key ?? req.query?.path) === 'string' ? req.query.key ?? req.query.path : ''
+    const key = toObjectKey(rawKey)
     if (!key) return res.status(400).json({ message: 'Missing key' })
+    // Only application file areas may be presigned — never arbitrary bucket keys.
+    if (key.length > 1024 || key.includes('..') || !isS3ObjectKey(key)) {
+      auditLog('authz.denied', { action: 'presign', prefix: key.split('/')[0].slice(0, 40) }, req, 'warn')
+      return res.status(403).json({ message: 'Forbidden' })
+    }
     if (!isStorageEnabled()) {
       return res.status(503).json({ message: 'Object storage is not configured' })
     }
@@ -9372,8 +9711,8 @@ router.get('/api/files/presign', optionalAuth, async (req, res) => {
     if (!url) return res.status(500).json({ message: 'Could not create presigned URL' })
     res.json({ ok: true, key, url, expiresIn: Number(process.env.PRESIGNED_URL_EXPIRY_SEC || 3600) })
   } catch (e) {
-    console.error('presign error:', e)
-    res.status(500).json({ message: e.message || 'Presign failed' })
+    console.error('presign error:', e.code || e.message)
+    res.status(500).json({ message: 'Presign failed' })
   }
 })
 
@@ -9399,7 +9738,15 @@ router.get('/index.php/bmc/inspection/download_sar_pdf/:inspectionId', async (re
   sendPlaceholderPdf(res, `sar-${req.params.inspectionId}.pdf`)
 })
 
-router.post('/thermal/generate', requireAuth, thermalGenerateHandler)
+/** Gemini calls cost money — cap per user. */
+const thermalLimit = createFixedWindowRateLimit({
+  name: 'thermal',
+  max: Number(process.env.THERMAL_RATE_LIMIT_PER_MIN || 20),
+  windowMs: 60 * 1000,
+  keyFn: (req) => `u:${req.user?.uid || clientIp(req)}`,
+  message: 'Too many thermal analysis requests. Please wait a minute.',
+})
+router.post('/thermal/generate', requireAuth, thermalLimit, thermalGenerateHandler)
 
 /** InSAR workbook — public read so the iframe dashboard can auto-load without JWT. */
 router.get('/insar/workbook', async (req, res) => {

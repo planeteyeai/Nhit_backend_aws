@@ -23,6 +23,16 @@ import {
 } from './routes/pointcloudViewerRoutes.js'
 import { createPointcloudInspectionRouter } from './routes/pointcloudInspectionRoutes.js'
 import { bootState } from './bootState.js'
+import {
+  bodyParsers,
+  hsts,
+  methodAndUrlGuard,
+  productionErrorScrubber,
+  securityHeaders,
+} from './lib/security/http.js'
+import { createFixedWindowRateLimit, clientIp } from './lib/rateLimit.js'
+import { auditLog } from './lib/security/audit.js'
+import { warmPasswordHashing } from './lib/password.js'
 
 /**
  * Mount the full BMS API onto an already-listening Express app (see boot.js).
@@ -44,14 +54,11 @@ export async function attachBmsApp(app) {
       pointcloud = { ok: false, error: e.message || String(e) }
     }
     if (isProduction()) {
+      // Booleans only — no hostnames, bucket names, converter paths or secret metadata.
       return {
         configured: Boolean(pointcloud?.configured),
         localConvert: Boolean(pointcloud?.localConvert),
-        mysqlConfigured: Boolean(
-          process.env.MYSQL_HOST && process.env.MYSQL_USER && process.env.MYSQL_DATABASE
-        ),
         ...getJwtHealthStatus(),
-        pointcloud,
       }
     }
     return {
@@ -118,9 +125,13 @@ export async function attachBmsApp(app) {
     })
   }
 
+  // Behind exactly one AWS ALB hop. Override with TRUST_PROXY_HOPS if CloudFront/another proxy is added.
   if (isProduction()) {
-    app.set('trust proxy', 1)
+    const hops = Number(process.env.TRUST_PROXY_HOPS || 1)
+    app.set('trust proxy', Number.isInteger(hops) && hops >= 0 ? hops : 1)
   }
+  app.disable('x-powered-by')
+  warmPasswordHashing()
 
   const corsOrigin = (process.env.CORS_ORIGIN || '').trim()
   const allowedOrigins = corsOrigin ? corsOrigin.split(',').map((s) => s.trim()).filter(Boolean) : []
@@ -154,27 +165,40 @@ export async function attachBmsApp(app) {
     if (!origin) return true
     if (allowedOrigins.includes(origin)) return true
     if (POTREE_VIEWER_ORIGINS.includes(origin)) return true
-    try {
-      const { protocol, hostname, port } = new URL(origin)
-      if (
-        protocol === 'https:' &&
-        (hostname === 'localhost' || hostname === '127.0.0.1') &&
-        (port === '5173' || port === '4173' || port === '')
-      ) {
-        return true
+    // Local dev origins are never trusted in production (credentials are allowed on CORS).
+    if (!isProduction()) {
+      try {
+        const { protocol, hostname, port } = new URL(origin)
+        if (
+          protocol === 'https:' &&
+          (hostname === 'localhost' || hostname === '127.0.0.1') &&
+          (port === '5173' || port === '4173' || port === '')
+        ) {
+          return true
+        }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
     }
     return false
   }
 
+  app.use(methodAndUrlGuard)
   app.use(
     helmet({
       crossOriginResourcePolicy: { policy: 'cross-origin' },
+      // CSP (incl. frame-ancestors) is set per response type in securityHeaders().
       contentSecurityPolicy: false,
+      // frame-ancestors supersedes X-Frame-Options; keep XFO off so allowed frontends can embed PDFs.
+      frameguard: false,
+      // HSTS only on HTTPS in production — see hsts().
+      strictTransportSecurity: false,
+      referrerPolicy: { policy: 'no-referrer' },
     })
   )
+  app.use(securityHeaders)
+  app.use(hsts)
+  app.use(productionErrorScrubber)
 
   app.set('etag', false)
 
@@ -191,13 +215,66 @@ export async function attachBmsApp(app) {
       },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'Range', 'Cache-Control', 'Pragma'],
-      exposedHeaders: ['Content-Disposition', 'Content-Range', 'Accept-Ranges', 'Content-Length'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'Range', 'Cache-Control', 'Pragma', 'X-Cloud-Name'],
+      exposedHeaders: ['Content-Disposition', 'Content-Range', 'Accept-Ranges', 'Content-Length', 'Retry-After'],
       optionsSuccessStatus: 204,
+      maxAge: 600,
     })
   )
-  app.use(express.json({ limit: '64mb' }))
-  app.use(express.urlencoded({ extended: true, limit: '64mb' }))
+  /** Broad per-IP ceiling for API traffic (static file / Potree range reads are excluded). */
+  const apiLimiter = createFixedWindowRateLimit({
+    name: 'api',
+    max: Number(process.env.API_RATE_LIMIT_PER_MIN || 1200),
+    windowMs: 60 * 1000,
+    keyFn: (req) => clientIp(req),
+    message: 'Too many requests. Please slow down.',
+  })
+  const uploadLimiter = createFixedWindowRateLimit({
+    name: 'upload',
+    max: Number(process.env.UPLOAD_RATE_LIMIT_PER_10MIN || 300),
+    windowMs: 10 * 60 * 1000,
+    keyFn: (req) => clientIp(req),
+    message: 'Too many uploads. Please wait a few minutes.',
+  })
+  const exportLimiter = createFixedWindowRateLimit({
+    name: 'export',
+    max: Number(process.env.EXPORT_RATE_LIMIT_PER_MIN || 30),
+    windowMs: 60 * 1000,
+    keyFn: (req) => clientIp(req),
+    message: 'Too many report/export requests. Please wait a minute.',
+  })
+  const EXPORT_PATH = /(export_pdf|export_excel|\/boq\/export\/|download_pdf|generate_boq_pdf|download_all_images|\/draft_report\/)/
+  function rateLimits(req, res, next) {
+    const p = req.path || ''
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      (p.startsWith('/upload/') || p.startsWith('/potree-models') || p.startsWith('/api/potree-models'))
+    ) {
+      return next()
+    }
+    let limiter = null
+    if (EXPORT_PATH.test(p)) limiter = exportLimiter
+    else if (req.method !== 'GET' && /multipart\/form-data/i.test(String(req.headers['content-type'] || ''))) {
+      limiter = uploadLimiter
+    }
+    let passed = false
+    apiLimiter(req, res, () => {
+      if (!limiter) {
+        passed = true
+        return next()
+      }
+      return limiter(req, res, () => {
+        passed = true
+        return next()
+      })
+    })
+    if (!passed && res.statusCode === 429) {
+      auditLog('ratelimit.exceeded', { bucket: limiter ? 'route' : 'api' }, req, 'warn')
+    }
+  }
+
+  app.use(rateLimits)
+  app.use(...bodyParsers())
 
   app.use((req, res, next) => {
     if (req.path.startsWith('/upload') || req.path.startsWith('/potree-models')) return next()
@@ -205,14 +282,27 @@ export async function attachBmsApp(app) {
     next()
   })
 
+  /** Report downloads and officials' signatures are never public static files. */
   function uploadSensitiveGuard(req, res, next) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next()
-    const rel = String(req.path || '').replace(/^\/+/, '')
-    if (!rel.startsWith('download/')) return next()
+    let rel = String(req.path || '').replace(/^\/+/, '')
+    try {
+      rel = decodeURIComponent(rel)
+    } catch {
+      return res.status(400).end()
+    }
+    rel = rel.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
+    if (!rel.startsWith('download/') && !rel.startsWith('sign/')) return next()
     return requireAuth(req, res, next)
   }
 
-  app.use('/upload', uploadSensitiveGuard, uploadS3Fallback, uploadStaticGuard, express.static(uploadDir))
+  app.use(
+    '/upload',
+    uploadSensitiveGuard,
+    uploadS3Fallback,
+    uploadStaticGuard,
+    express.static(uploadDir, { dotfiles: 'deny', index: false, redirect: false })
+  )
 
   app.use(createPointcloudViewerRouter())
   app.use('/api/pointcloud-inspection', createPointcloudInspectionRouter())
@@ -272,6 +362,19 @@ export async function attachBmsApp(app) {
       return
     }
 
+    if (err?.name === 'MulterError') {
+      const tooBig = err.code === 'LIMIT_FILE_SIZE' || err.code === 'LIMIT_FIELD_VALUE'
+      if (!res.headersSent) {
+        res.status(tooBig ? 413 : 400).json({
+          ok: false,
+          error: tooBig ? 'File too large' : 'Invalid upload',
+          message: tooBig ? 'File too large' : 'Invalid upload',
+          code: err.code,
+        })
+      }
+      return
+    }
+
     if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
       if (!res.headersSent) {
         res.status(413).json({
@@ -297,10 +400,16 @@ export async function attachBmsApp(app) {
       return
     }
 
-    console.error(err)
-    const status = err.status && Number.isInteger(err.status) ? err.status : 500
-    const body = { ok: false, error: 'Internal server error' }
-    if (!isProduction() && err.message) {
+    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500
+    if (status >= 500) {
+      console.error('[error]', err?.code || err?.name || 'Error', String(err?.message || '').slice(0, 300))
+    }
+    // 4xx errors raised deliberately (validation) may show their message; 5xx never do.
+    const body =
+      status < 500
+        ? { ok: false, error: String(err?.message || 'Bad request').slice(0, 200), message: String(err?.message || 'Bad request').slice(0, 200) }
+        : { ok: false, error: 'Internal server error' }
+    if (status >= 500 && !isProduction() && err?.message) {
       body.detail = err.message
     }
     if (!res.headersSent) {

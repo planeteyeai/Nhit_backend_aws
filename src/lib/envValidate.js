@@ -20,16 +20,13 @@ export function jwtWeakReason(value) {
   return null
 }
 
-/** Safe status for /health (no secret leakage). */
+/** Safe status for /health — booleans only (never length, reason or value of the secret). */
 export function getJwtHealthStatus() {
   const raw = process.env.JWT_SECRET
   const present = raw !== undefined && String(raw).trim() !== ''
   const reason = jwtWeakReason(raw)
   return {
     jwtOk: !authConfigBlocked && reason === null && present,
-    jwtPresent: present,
-    jwtLen: present ? String(raw).trim().length : 0,
-    jwtReason: authConfigBlocked ? reason || 'blocked' : reason || 'ok',
   }
 }
 
@@ -100,8 +97,29 @@ export function assertProductionConfig() {
     )
   }
 
+  if (!reason && jwt.length < 32) {
+    console.warn('[WARN] JWT_SECRET is shorter than 32 characters — rotate to a random 64-hex-char secret')
+  }
+
+  const dbUser = String(process.env.MYSQL_USER || '').trim().toLowerCase()
+  if (dbUser === 'root' || dbUser === 'admin') {
+    console.warn(
+      '[WARN] MYSQL_USER is a root/master account — use a dedicated least-privilege application user'
+    )
+  }
+  const ssl = ['1', 'true'].includes(String(process.env.MYSQL_SSL || '').toLowerCase())
+  if (!ssl) {
+    console.warn('[WARN] MYSQL_SSL is off — database traffic is not encrypted in transit')
+  } else if (['0', 'false'].includes(String(process.env.MYSQL_SSL_REJECT_UNAUTHORIZED || '').toLowerCase())) {
+    console.warn(
+      '[WARN] MYSQL_SSL_REJECT_UNAUTHORIZED=false — server certificate is not verified (set MYSQL_SSL_CA to the RDS CA bundle)'
+    )
+  }
+
   const cors = String(process.env.CORS_ORIGIN || '').trim()
   if (!cors) {
     console.warn('[WARN] CORS_ORIGIN not set — browser requests from production frontend will be blocked')
+  } else if (cors.split(',').some((o) => o.trim() === '*')) {
+    console.warn('[WARN] CORS_ORIGIN contains "*" — ignored; list explicit https origins')
   }
 }

@@ -7,6 +7,8 @@ import path from 'path'
 import express from 'express'
 import multer from 'multer'
 import fs from 'fs'
+import { requireAuth, requireReviewer } from '../middleware/auth.js'
+import { auditLog } from '../lib/security/audit.js'
 
 const require = createRequire(import.meta.url)
 
@@ -23,6 +25,23 @@ const s3 = require('../pointcloudViewer/lib/s3.js')
 const localConvert = require('../pointcloudViewer/lib/localConvert.js')
 const bulkConvert = require('../pointcloudViewer/lib/bulkConvert.js')
 const pointcloudStateHandler = require('../pointcloudViewer/api/pointcloud-state/id.js')
+
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+/** Reads stay public (Potree viewer pages); every write needs a signed-in BMS user. */
+function authForWrites(req, res, next) {
+  if (READ_METHODS.has(req.method)) return next()
+  return requireAuth(req, res, next)
+}
+
+/** Deleting a cloud also deletes its S3 objects → reviewer (BMC / Super Admin) only. */
+function guardCloudsDelete(req, res, next) {
+  if (req.method !== 'DELETE') return authForWrites(req, res, next)
+  return requireReviewer(req, res, () => {
+    auditLog('pointcloud.cloud.delete', { id: String(req.query?.id || '').slice(0, 80) }, req, 'warn')
+    next()
+  })
+}
 
 function adapt(handler) {
   return (req, res) => {
@@ -42,14 +61,16 @@ export function createPointcloudViewerRouter() {
 
   const storage = multer.diskStorage({
     destination(req, file, cb) {
-      const id = req.localJobId
+      const id = String(req.localJobId || '').replace(/[^A-Za-z0-9_-]/g, '')
+      if (!id) return cb(new Error('Invalid job id'))
       const dir = path.join(localConvert.TMP_ROOT, id, 'in')
       fs.mkdirSync(dir, { recursive: true })
       cb(null, dir)
     },
     filename(req, file, cb) {
-      const safe = String(file.originalname || 'scan.las').replace(/\\/g, '/').split('/').pop()
-      cb(null, safe)
+      const base = String(file.originalname || 'scan.las').replace(/\\/g, '/').split('/').pop()
+      const safe = base.replace(/[^A-Za-z0-9._ +-]/g, '_').replace(/^\.+/, '').slice(-120)
+      cb(null, /\.(las|laz)$/i.test(safe) ? safe : 'scan.las')
     },
   })
 
@@ -69,21 +90,21 @@ export function createPointcloudViewerRouter() {
   // Alias used by tnmy manager UI / legacy clients.
   router.all('/api/pointcloud-viewer/health', adapt(health))
 
-  router.all('/api/clouds', adapt(clouds))
-  router.all('/api/upload/create', adapt(createUpload))
-  router.all('/api/upload/part', adapt(signPart))
-  router.all('/api/upload/complete', adapt(completeUpload))
-  router.all('/api/upload/abort', adapt(abortUpload))
-  router.all('/api/las/create', adapt(lasCreate))
-  router.all('/api/las/complete', adapt(lasComplete))
+  router.all('/api/clouds', guardCloudsDelete, adapt(clouds))
+  router.all('/api/upload/create', authForWrites, adapt(createUpload))
+  router.all('/api/upload/part', authForWrites, adapt(signPart))
+  router.all('/api/upload/complete', authForWrites, adapt(completeUpload))
+  router.all('/api/upload/abort', authForWrites, adapt(abortUpload))
+  router.all('/api/las/create', authForWrites, adapt(lasCreate))
+  router.all('/api/las/complete', authForWrites, adapt(lasComplete))
   router.all('/api/las/job', adapt(lasJob))
 
-  router.all('/api/pointcloud-state/:id', express.json({ limit: '25mb' }), (req, res) => {
+  router.all('/api/pointcloud-state/:id', authForWrites, express.json({ limit: '25mb' }), (req, res) => {
     req.params = req.params || {}
     return pointcloudStateHandler(req, res)
   })
 
-  router.post('/api/local/convert', (req, res) => {
+  router.post('/api/local/convert', requireAuth, (req, res) => {
     const nameHint = String(req.query.name || req.headers['x-cloud-name'] || 'cloud').trim() || 'cloud'
     const id = s3.slugify(nameHint)
     req.localJobId = id
@@ -160,18 +181,24 @@ export function createPointcloudViewerRouter() {
     })
   })
 
-  router.get('/api/bulk/las', async (req, res) => {
+  router.get('/api/bulk/las', requireAuth, async (req, res) => {
     try {
       const prefix = String(req.query.prefix || bulkConvert.getDefaultPrefix())
+      // Listing is limited to the application's upload area (no arbitrary bucket enumeration).
+      const allowedRoot = String(bulkConvert.getDefaultPrefix() || 'upload/').split('/')[0] + '/'
+      const p = prefix.replace(/^\/+/, '')
+      if (prefix.length > 300 || prefix.includes('..') || !(p.startsWith('upload/') || p.startsWith(allowedRoot))) {
+        return res.status(400).json({ error: 'Invalid prefix' })
+      }
       const data = await bulkConvert.listLas(prefix)
       return res.status(200).json(data)
     } catch (err) {
       console.error(err)
-      return res.status(err.status || 500).json({ error: err.message || 'Failed to list LAS' })
+      return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Failed to list LAS' })
     }
   })
 
-  router.post('/api/bulk/publish', express.json(), async (req, res) => {
+  router.post('/api/bulk/publish', requireAuth, express.json({ limit: '1mb' }), async (req, res) => {
     try {
       const keys = req.body?.keys
       const prefix = req.body?.prefix || bulkConvert.getDefaultPrefix()
@@ -179,7 +206,7 @@ export function createPointcloudViewerRouter() {
       return res.status(200).json(data)
     } catch (err) {
       console.error(err)
-      return res.status(err.status || 500).json({ error: err.message || 'Failed to start bulk publish' })
+      return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Failed to start bulk publish' })
     }
   })
 
@@ -189,14 +216,14 @@ export function createPointcloudViewerRouter() {
     return res.status(200).json(data)
   })
 
-  router.post('/api/bulk/abort', express.json(), (req, res) => {
+  router.post('/api/bulk/abort', requireAuth, express.json({ limit: '16kb' }), (req, res) => {
     try {
       const scope = req.body?.scope === 'overall' ? 'overall' : 'current'
       const data = scope === 'overall' ? bulkConvert.abortOverall() : bulkConvert.abortCurrent()
       return res.status(200).json(data)
     } catch (err) {
       console.error(err)
-      return res.status(err.status || 500).json({ error: err.message || 'Abort failed' })
+      return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Abort failed' })
     }
   })
 

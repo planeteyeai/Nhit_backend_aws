@@ -1,9 +1,14 @@
+const IS_PROD = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+
 function send(res, status, body) {
+	// Never leak SDK / filesystem error text to clients in production (logged server-side instead).
+	if (IS_PROD && status >= 500 && body && typeof body === "object") {
+		body = { error: "Server error" };
+	}
 	res.statusCode = status;
 	res.setHeader("Content-Type", "application/json");
-	res.setHeader("Access-Control-Allow-Origin", "*");
-	res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-	res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+	// CORS is decided once by the Express `cors` middleware (explicit origin allow-list);
+	// a wildcard here would override it for these endpoints.
 	if (status === 204) {
 		res.end();
 		return;
@@ -18,15 +23,29 @@ async function readJson(req) {
 	if (typeof req.body === "string" && req.body.length) {
 		return JSON.parse(req.body);
 	}
+	const MAX = 1024 * 1024;
+	let total = 0;
 
 	const chunks = [];
 	for await (const chunk of req) {
+		total += chunk.length;
+		if (total > MAX) {
+			const err = new Error("Request body too large");
+			err.status = 413;
+			throw err;
+		}
 		chunks.push(chunk);
 	}
 	if (!chunks.length) return {};
 	const text = Buffer.concat(chunks).toString("utf8");
 	if (!text) return {};
-	return JSON.parse(text);
+	try {
+		return JSON.parse(text);
+	} catch {
+		const err = new Error("Invalid JSON body");
+		err.status = 400;
+		throw err;
+	}
 }
 
 function getQueryId(req) {

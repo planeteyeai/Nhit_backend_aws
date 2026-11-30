@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { randomUUID } from 'crypto'
 import AdmZip from 'adm-zip'
+import { assertZipWithinLimits } from './security/uploads.js'
 import {
   deleteBucketPrefix,
   isStorageEnabled,
@@ -702,7 +703,14 @@ export async function processPanoramaUpload(req, uploadRoot, options = {}) {
     throw err
   }
 
-  const bridgeId = String(options?.bridgeId || req.body?.bridgeId || req.query?.bridgeId || '').trim()
+  const bridgeIdRaw = String(options?.bridgeId || req.body?.bridgeId || req.query?.bridgeId || '').trim()
+  // Used in storage paths: digits only (blocks "../" traversal via body/query).
+  if (bridgeIdRaw && !/^\d{1,10}$/.test(bridgeIdRaw)) {
+    const err = new Error('Invalid bridge id')
+    err.status = 400
+    throw err
+  }
+  const bridgeId = bridgeIdRaw
   const uploadOpts = bridgeId ? { bridgeId } : {}
   const filename = String(file.originalname || 'upload').toLowerCase()
   const originalName = String(file.originalname || 'upload')
@@ -710,6 +718,7 @@ export async function processPanoramaUpload(req, uploadRoot, options = {}) {
   try {
     if (filename.endsWith('.zip')) {
       const zip = hasBuffer ? new AdmZip(file.buffer) : new AdmZip(file.path)
+      assertZipWithinLimits(zip)
       const entries = zipEntriesWithoutNoise(zip)
       const zipMeta = {
         ...uploadOpts,
