@@ -955,11 +955,10 @@ async function buildScheduleNotificationFilters(req) {
     where += ' AND b.project_name = ?'
     params.push(scopedProject)
   } else {
-    const projectName = String(req.query?.projectName || req.query?.project_name || '').trim()
-    if (projectName) {
-      where += ' AND b.project_name LIKE ?'
-      params.push(`%${projectName}%`)
-    }
+    where = appendProjectNameFilter(where, params, {
+      project_name: String(req.query?.project_name || req.query?.projectName || '').trim(),
+      project_names: String(req.query?.project_names || '').trim(),
+    })
   }
 
   const structureType = String(req.query?.structureType || req.query?.structure_type || req.query?.type_of_bridge || '').trim()
