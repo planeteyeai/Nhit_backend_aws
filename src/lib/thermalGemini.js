@@ -94,7 +94,8 @@ export async function thermalGenerateHandler(req, res) {
   if (!apiKey) {
     return res.status(503).json({
       ok: false,
-      message: 'Gemini API key is not configured. Set GEMINI_API_KEY on the backend.',
+      message:
+        'Gemini API key is not configured. Set GEMINI_API_KEY in Backend/Nhit_backend_aws/.env and restart the backend.',
     })
   }
 

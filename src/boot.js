@@ -3,10 +3,14 @@
  * If attach fails, health still returns 200 with ready=false so the circuit breaker
  * does not flap while CloudWatch shows the real stack (stack traces are never sent to clients).
  */
+import path from 'path'
+import { fileURLToPath } from 'url'
 import express from 'express'
 import dotenv from 'dotenv'
 import { bootState } from './bootState.js'
 
+const __bootDir = path.dirname(fileURLToPath(import.meta.url))
+dotenv.config({ path: path.join(__bootDir, '..', '.env') })
 dotenv.config()
 
 const PORT = Number(process.env.PORT || 8080)
