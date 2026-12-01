@@ -1003,13 +1003,17 @@ async function countScheduleNotificationList(req) {
 }
 
 /** PHP bmc/Bridge.php — reminder on 15th of month before selected schedule month. */
-function reminderDateFromScheduleMonth(monthStr) {
+function reminderDateFromScheduleMonth(monthStr, yearStr = '') {
   const month = String(monthStr || '').trim()
   if (!month) return null
   const mm = Number(month)
   if (!Number.isFinite(mm) || mm < 1 || mm > 12) return null
-  const currentYear = new Date().getFullYear()
-  const d = new Date(currentYear, mm - 1, 1)
+  const parsedYear = Number(String(yearStr || '').trim())
+  const year =
+    Number.isFinite(parsedYear) && parsedYear >= 2000 && parsedYear <= 2100
+      ? parsedYear
+      : new Date().getFullYear()
+  const d = new Date(year, mm - 1, 1)
   d.setMonth(d.getMonth() - 1)
   d.setDate(15)
   return formatReminderDate(d)
@@ -1066,7 +1070,11 @@ async function deactivateActiveSchedulesForBridge(bridgeId, userId = 0) {
 }
 
 /** PHP bmc/Bridge.php schedule_inspecion — create pending site notifications. */
-async function syncRegularScheduleNotifications(bridgeId, siId, { preMonth, postMonth, routineMonth }) {
+async function syncRegularScheduleNotifications(
+  bridgeId,
+  siId,
+  { preMonth, postMonth, routineMonth, scheduleYear, routineYear },
+) {
   const created = []
   if (String(preMonth || '').trim()) {
     await pool.query(`UPDATE schedule_inspecion_notification SET status = 'Read' WHERE bridge_id = ?`, [
@@ -1076,7 +1084,7 @@ async function syncRegularScheduleNotifications(bridgeId, siId, { preMonth, post
       bridgeId,
       siId,
       inspecionType: 'Pre Monsoon',
-      reminderDate: reminderDateFromScheduleMonth(preMonth),
+      reminderDate: reminderDateFromScheduleMonth(preMonth, scheduleYear),
     })
     if (id) created.push(id)
   }
@@ -1085,16 +1093,22 @@ async function syncRegularScheduleNotifications(bridgeId, siId, { preMonth, post
       bridgeId,
       siId,
       inspecionType: 'Post Monsoon',
-      reminderDate: reminderDateFromScheduleMonth(postMonth),
+      reminderDate: reminderDateFromScheduleMonth(postMonth, scheduleYear),
     })
     if (id) created.push(id)
   }
   if (String(routineMonth || '').trim()) {
+    const routineYearNum = Number(String(routineYear || '').trim())
+    const fallbackRoutineYear = Number(scheduleYear) + 1 || new Date().getFullYear() + 1
+    const resolvedRoutineYear =
+      Number.isFinite(routineYearNum) && routineYearNum >= 2000 && routineYearNum <= 2100
+        ? String(routineYearNum)
+        : String(fallbackRoutineYear)
     const id = await insertScheduleNotification({
       bridgeId,
       siId,
       inspecionType: 'Routine Inspecion',
-      reminderDate: reminderDateFromScheduleMonth(routineMonth),
+      reminderDate: reminderDateFromScheduleMonth(routineMonth, resolvedRoutineYear),
     })
     if (id) created.push(id)
   }
@@ -8013,6 +8027,12 @@ router.post('/bridge/schedule_inspecion/:bridgeId', requireAuth, async (req, res
     const postMonth = b.post_month || b.postMonth || ''
     const routineMonth = b.routine_inspecion_month || b.routineInspectionMonth || ''
     const routineFreq = b.routine_inspecion_frequency || b.routineInspectionFrequency || ''
+    const scheduleYearRaw = b.schedule_year || b.scheduleYear || ''
+    const scheduleYearNum = Number(String(scheduleYearRaw).trim())
+    const scheduleYear =
+      Number.isFinite(scheduleYearNum) && scheduleYearNum >= 2000 && scheduleYearNum <= 2100
+        ? String(scheduleYearNum)
+        : String(new Date().getFullYear())
     const uid = req.user?.uid || 0
 
     const [existing] = await pool.query(
@@ -8025,17 +8045,17 @@ router.post('/bridge/schedule_inspecion/:bridgeId', requireAuth, async (req, res
       siId = Number(existing[0].si_id)
       await pool.query(
         `UPDATE schedule_inspecion
-         SET pre_month = ?, post_month = ?, routine_inspecion_month = ?, routine_inspecion_frequency = ?,
+         SET schedule_year = ?, pre_month = ?, post_month = ?, routine_inspecion_month = ?, routine_inspecion_frequency = ?,
              status = 'Active', updated_by = ?, updated_on = CURDATE()
          WHERE si_id = ?`,
-        [preMonth, postMonth, routineMonth, routineFreq, uid, siId],
+        [scheduleYear, preMonth, postMonth, routineMonth, routineFreq, uid, siId],
       )
     } else {
       const [ins] = await pool.query(
         `INSERT INTO schedule_inspecion
-         (bridge_id, pre_month, post_month, routine_inspecion_month, routine_inspecion_frequency, status, updated_by, updated_on)
-         VALUES (?,?,?,?,?,?,?,CURDATE())`,
-        [bridgeId, preMonth, postMonth, routineMonth, routineFreq, 'Active', uid],
+         (bridge_id, schedule_year, pre_month, post_month, routine_inspecion_month, routine_inspecion_frequency, status, updated_by, updated_on)
+         VALUES (?,?,?,?,?,?,?,?,CURDATE())`,
+        [bridgeId, scheduleYear, preMonth, postMonth, routineMonth, routineFreq, 'Active', uid],
       )
       siId = Number(ins.insertId)
     }
@@ -8045,10 +8065,19 @@ router.post('/bridge/schedule_inspecion/:bridgeId', requireAuth, async (req, res
       [uid, bridgeId],
     )
 
+    const routineYearRaw = b.routine_year || b.routineYear || ''
+    const routineYearNum = Number(String(routineYearRaw).trim())
+    const routineYear =
+      Number.isFinite(routineYearNum) && routineYearNum >= 2000 && routineYearNum <= 2100
+        ? String(routineYearNum)
+        : String(Number(scheduleYear) + 1)
+
     const notificationIds = await syncRegularScheduleNotifications(bridgeId, siId, {
       preMonth,
       postMonth,
       routineMonth,
+      scheduleYear,
+      routineYear,
     })
     clearDashboardCountsCache()
 

@@ -1217,6 +1217,7 @@ DROP TABLE IF EXISTS `schedule_inspecion`;
 CREATE TABLE `schedule_inspecion` (
   `si_id` int NOT NULL AUTO_INCREMENT,
   `bridge_id` int NOT NULL,
+  `schedule_year` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,
   `pre_month` varchar(200) COLLATE utf8mb4_general_ci NOT NULL,
   `post_month` varchar(200) COLLATE utf8mb4_general_ci NOT NULL,
   `routine_inspecion_month` varchar(100) COLLATE utf8mb4_general_ci NOT NULL,
