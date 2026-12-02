@@ -175,11 +175,14 @@ import {
   resetInspectionSectionFlags,
   blankBoqFields,
   markInspectionSectionYes,
+  markInspectionSectionNo,
   markBridgeStepYes,
   refreshBridgeFormFilled,
   applyBridgeBmcDecision,
   closeBridgeInventory,
 } from '../lib/statusFlags.js'
+
+const COMPONENT_NOT_APPLICABLE_MARKER = 'NOT_APPLICABLE'
 import {
   findPotreeModelByChainage,
   invalidatePotreeCatalogCache,
@@ -5523,6 +5526,29 @@ async function ensureBearingRatingDetailsNameOfSpanColumn() {
   }
 }
 
+let bearingRatingDetailsImagesColumnReady = false
+async function ensureBearingRatingDetailsImagesColumn() {
+  if (bearingRatingDetailsImagesColumnReady) return
+  try {
+    const [cols] = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME = 'bearing_rating_details'
+         AND COLUMN_NAME = 'images'
+       LIMIT 1`,
+    )
+    if (!cols?.length) {
+      await pool.query(
+        `ALTER TABLE bearing_rating_details
+         ADD COLUMN images TEXT NULL AFTER bearing_condition`,
+      )
+    }
+    bearingRatingDetailsImagesColumnReady = true
+  } catch (e) {
+    console.error('[db] bearing_rating_details.images ensure:', e.message)
+  }
+}
+
 const upsertBearingRatingDetails = async ({
   bridgeInspectionId,
   componentType,
@@ -5531,10 +5557,13 @@ const upsertBearingRatingDetails = async ({
   bearingType,
   bearingCondition,
   nameOfSpan = '',
+  images = '',
   userId = 0,
 }) => {
   await ensureBearingRatingDetailsNameOfSpanColumn()
+  await ensureBearingRatingDetailsImagesColumn()
   const span = String(nameOfSpan || '').trim() || null
+  const imagesValue = String(images || '').trim() || null
   const [existing] = await pool.query(
     `SELECT id FROM bearing_rating_details
      WHERE bridge_inspection_id = ? AND component_type = ? AND form_no = ?
@@ -5545,17 +5574,18 @@ const upsertBearingRatingDetails = async ({
   if (existing[0]) {
     await pool.query(
       `UPDATE bearing_rating_details
-       SET bearing_name = ?, bearing_type = ?, bearing_condition = ?, name_of_span = ?, updated_by = ?, updated_on = NOW()
+       SET bearing_name = ?, bearing_type = ?, bearing_condition = ?, name_of_span = ?, images = ?,
+           updated_by = ?, updated_on = NOW()
        WHERE id = ?`,
-      [bearingName, bearingType, bearingCondition, span, userId, existing[0].id]
+      [bearingName, bearingType, bearingCondition, span, imagesValue, userId, existing[0].id]
     )
     return existing[0].id
   }
 
   const [r] = await pool.query(
     `INSERT INTO bearing_rating_details
-     (bridge_inspection_id, component_type, form_no, name_of_span, bearing_name, bearing_type, bearing_condition, created_by, created_on, updated_by, updated_on)
-     VALUES (?,?,?,?,?,?,?,?,NOW(),?,NOW())`,
+     (bridge_inspection_id, component_type, form_no, name_of_span, bearing_name, bearing_type, bearing_condition, images, created_by, created_on, updated_by, updated_on)
+     VALUES (?,?,?,?,?,?,?,?,?,NOW(),?,NOW())`,
     [
       bridgeInspectionId,
       componentType,
@@ -5564,6 +5594,7 @@ const upsertBearingRatingDetails = async ({
       bearingName,
       bearingType,
       bearingCondition,
+      imagesValue,
       Number(userId || 0),
       Number(userId || 0),
     ]
@@ -5613,13 +5644,14 @@ router.post('/inspection/save_pedestal_rating', optionalAuth, async (req, res) =
 router.get('/inspection/:inspectionId/bearing_rating_details', optionalAuth, async (req, res) => {
   try {
     await ensureBearingRatingDetailsNameOfSpanColumn()
+    await ensureBearingRatingDetailsImagesColumn()
     const inspectionId = Number(req.params.inspectionId || 0)
     if (!inspectionId) {
       return res.status(400).json({ success: false, message: 'inspectionId is required' })
     }
     const [rows] = await pool.query(
       `SELECT id, bridge_inspection_id, component_type, form_no, name_of_span,
-              bearing_name, bearing_type, bearing_condition, created_on, updated_on
+              bearing_name, bearing_type, bearing_condition, images, created_on, updated_on
        FROM bearing_rating_details
        WHERE bridge_inspection_id = ?
          AND LOWER(component_type) = 'bearing'
@@ -5646,6 +5678,9 @@ router.post('/inspection/save_bearing_details', optionalAuth, async (req, res) =
     const bearingType = String(body.bearing_type || '').trim()
     const bearingCondition = String(body.bearing_condition || '').trim()
     const nameOfSpan = String(body.name_of_span || '').trim()
+    const images = Array.isArray(body.images)
+      ? body.images.filter(Boolean).map((x) => String(x).trim()).filter(Boolean).join(',')
+      : String(body.images || body.distress_images || '').trim()
     if (!bridgeInspectionId || !formNo || !bearingAndPedestalName || !bearingType) {
       return res.status(400).json({
         success: false,
@@ -5662,6 +5697,7 @@ router.post('/inspection/save_bearing_details', optionalAuth, async (req, res) =
       bearingType,
       bearingCondition,
       nameOfSpan,
+      images,
       userId: req.user?.uid || 0,
     })
 
@@ -5672,6 +5708,7 @@ router.post('/inspection/save_bearing_details', optionalAuth, async (req, res) =
       id,
       name_of_span: nameOfSpan,
       bearing_condition: bearingCondition,
+      images,
     })
   } catch (e) {
     console.error(e)
@@ -5690,6 +5727,9 @@ router.post('/inspection/save_bearing_rating', optionalAuth, async (req, res) =>
     const bearingType = String(body.bearing_type || '').trim()
     const bearingCondition = String(body.bearing_condition || '').trim()
     const nameOfSpan = String(body.name_of_span || '').trim()
+    const images = Array.isArray(body.images)
+      ? body.images.filter(Boolean).map((x) => String(x).trim()).filter(Boolean).join(',')
+      : String(body.images || body.distress_images || '').trim()
     if (!bridgeInspectionId || !formNo || !ratingId || !bearingAndPedestalName || !bearingType) {
       return res.status(400).json({
         success: false,
@@ -5716,6 +5756,7 @@ router.post('/inspection/save_bearing_rating', optionalAuth, async (req, res) =>
       bearingType,
       bearingCondition,
       nameOfSpan,
+      images,
       userId: req.user?.uid || 0,
     })
 
@@ -5728,6 +5769,7 @@ router.post('/inspection/save_bearing_rating', optionalAuth, async (req, res) =>
       created: Boolean(result.created),
       bearing_condition: bearingCondition,
       name_of_span: nameOfSpan,
+      images,
     })
   } catch (e) {
     console.error(e)
@@ -5809,10 +5851,17 @@ router.post('/inspection/:inspectionId/rating', optionalAuth, async (req, res) =
   try {
     const { inspectionId } = req.params
     const body = req.body || {}
-    const ratingId = Number(body.rating_id || 0)
     const componentType = String(body.component_type || '').trim()
-    if (!ratingId || !componentType) {
+    const notApplicable =
+      body.not_applicable === true ||
+      String(body.not_applicable || '').trim().toLowerCase() === 'true' ||
+      String(body.repair_methodology || '').trim().toUpperCase() === COMPONENT_NOT_APPLICABLE_MARKER
+    const ratingId = notApplicable ? 0 : Number(body.rating_id || 0)
+    if (!componentType || (!notApplicable && !ratingId)) {
       return res.status(400).json({ message: 'rating_id and component_type are required' })
+    }
+    if (notApplicable) {
+      body.repair_methodology = COMPONENT_NOT_APPLICABLE_MARKER
     }
     const normalizedType = componentType.toLowerCase().replace(/\s+/g, '_')
     const foundationId = Number(body.foundation_id || 0)
@@ -5852,16 +5901,17 @@ router.post('/inspection/:inspectionId/rating', optionalAuth, async (req, res) =
     if (existing[0]) {
       await pool.query(
         `UPDATE inspection_component_rating
-         SET rating_id = ?, form_no = ?, updated_by = ?, updated_on = NOW()
+         SET rating_id = ?, form_no = ?, repair_methodology = ?, status = 'Active', updated_by = ?, updated_on = NOW()
          WHERE id = ?`,
         [
           ratingId,
           normalizedType === 'wearing_coat' && formNo > 0 ? formNo : Number(existing[0].form_no || formNo || 0),
+          body.repair_methodology || '',
           req.user?.uid || 0,
           existing[0].id,
         ]
       )
-      return res.json({ success: true, id: existing[0].id, updated: true })
+      return res.json({ success: true, id: existing[0].id, updated: true, not_applicable: notApplicable })
     }
     const [r] = await pool.query(
       `INSERT INTO inspection_component_rating
@@ -5886,9 +5936,149 @@ router.post('/inspection/:inspectionId/rating', optionalAuth, async (req, res) =
         body.repair_methodology || '',
       ]
     )
-    res.json({ success: true, id: r.insertId, created: true })
+    res.json({ success: true, id: r.insertId, created: true, not_applicable: notApplicable })
   } catch (e) {
     res.status(500).json({ message: e.message })
+  }
+})
+
+/** Mark a whole inspection component as Not Applicable (skip form fields + numeric rating). */
+router.post('/inspection/:inspectionId/component_not_applicable', requireAuth, async (req, res) => {
+  try {
+    const inspectionId = Number(req.params.inspectionId || 0)
+    const componentType = String(req.body?.component_type || '').trim().toLowerCase()
+    const notApplicable =
+      req.body?.not_applicable === true ||
+      String(req.body?.not_applicable || '').trim().toLowerCase() === 'true'
+    if (!inspectionId) return res.status(400).json({ success: false, message: 'Invalid inspection id' })
+    if (componentType !== 'subways') {
+      return res.status(400).json({ success: false, message: 'Only subways Not Applicable is supported' })
+    }
+
+    const userId = req.user?.uid || 0
+    if (notApplicable) {
+      const naPayload = {
+        pier_condition: 'Not Applicable',
+        large_excavations_done: 'Not Applicable',
+        damages_to_protective_measures: 'Not Applicable',
+        damages_to_protective_coating_or_paint: 'Not Applicable',
+        pier_condition_image: '',
+        large_excavations_done_image: '',
+        damages_to_protective_measures_image: '',
+        damages_to_protective_coating_or_paint_image: '',
+        status: 'Completed',
+      }
+      // Reuse component upsert by posting through the same mapping helpers.
+      const cfg = INSPECTION_COMPONENTS.subways
+      const dataObj = toDbComponentPayload('subways', naPayload)
+      const [metaRows] = await pool.query(
+        `SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT, DATA_TYPE, COLUMN_TYPE
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+        [cfg.table],
+      )
+      const resolvedPk = await resolveInspectionComponentPk(cfg, metaRows)
+      const allowed = new Set(metaRows.map((r) => r.COLUMN_NAME))
+      const patch = Object.fromEntries(Object.entries(dataObj).filter(([k]) => allowed.has(k)))
+      patch.bridge_inspection_id = inspectionId
+      if (allowed.has('status')) {
+        const statusMeta = metaRows.find((r) => r.COLUMN_NAME === 'status')
+        patch.status = ensureEnumValue(statusMeta, patch.status || 'Completed')
+      }
+      if (allowed.has('created_by')) patch.created_by = Number(userId)
+      if (allowed.has('created_on')) patch.created_on = new Date()
+      if (allowed.has('updated_by')) patch.updated_by = Number(userId)
+      if (allowed.has('updated_on')) patch.updated_on = new Date()
+      for (const c of metaRows) {
+        const col = c.COLUMN_NAME
+        if (!allowed.has(col) || col === resolvedPk) continue
+        if (patch[col] !== undefined && patch[col] !== null) continue
+        const nullable = c.IS_NULLABLE === 'YES'
+        const hasDefault = c.COLUMN_DEFAULT !== null
+        if (!nullable && !hasDefault) {
+          if (String(c.DATA_TYPE).toLowerCase() === 'enum' && typeof c.COLUMN_TYPE === 'string') {
+            patch[col] = ensureEnumValue(c, patch[col])
+          } else {
+            patch[col] = fallbackValueForDataType(c.DATA_TYPE)
+          }
+        }
+      }
+      const [existingComp] = await pool.query(
+        `SELECT \`${resolvedPk}\` AS id FROM \`${cfg.table}\` WHERE bridge_inspection_id = ? ORDER BY \`${resolvedPk}\` DESC LIMIT 1`,
+        [inspectionId],
+      )
+      const existingCompId = Number(existingComp[0]?.id || 0)
+      const cols = Object.keys(patch).filter((k) => k !== resolvedPk && patch[k] !== undefined)
+      if (existingCompId) {
+        const setKeys = cols.filter((c) => c !== 'bridge_inspection_id' && c !== 'created_by' && c !== 'created_on')
+        const setClause = setKeys.map((c) => `\`${c}\` = ?`).join(', ')
+        await pool.query(`UPDATE \`${cfg.table}\` SET ${setClause} WHERE \`${resolvedPk}\` = ?`, [
+          ...setKeys.map((k) => patch[k]),
+          existingCompId,
+        ])
+      } else {
+        await pool.query(
+          `INSERT INTO \`${cfg.table}\` (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+          cols.map((k) => patch[k]),
+        )
+      }
+
+      const [existingRating] = await pool.query(
+        `SELECT id FROM inspection_component_rating
+         WHERE bridge_inspection_id = ? AND component_type = ? AND status = 'Active'
+         ORDER BY id DESC LIMIT 1`,
+        [inspectionId, 'subways'],
+      )
+      if (existingRating[0]) {
+        await pool.query(
+          `UPDATE inspection_component_rating
+           SET rating_id = 0, repair_methodology = ?, status = 'Active', updated_by = ?, updated_on = NOW()
+           WHERE id = ?`,
+          [COMPONENT_NOT_APPLICABLE_MARKER, userId, existingRating[0].id],
+        )
+      } else {
+        await pool.query(
+          `INSERT INTO inspection_component_rating
+           (bridge_inspection_id, rating_id, component_type, bearing_and_pedestal_name, bearing_type, component_name,
+            foundation_id, superstructure_id, expansion_joint_id, form_no, status, created_by, created_on, updated_by, updated_on, repair_methodology)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW(),?,?,?)`,
+          [
+            inspectionId,
+            0,
+            'subways',
+            '',
+            '',
+            'subways',
+            0,
+            0,
+            0,
+            0,
+            'Active',
+            userId,
+            userId,
+            new Date(),
+            COMPONENT_NOT_APPLICABLE_MARKER,
+          ],
+        )
+      }
+      await markInspectionSectionYes(pool, inspectionId, INSPECTION_COMPONENT_FLAGS.subways, userId)
+      return res.json({ success: true, not_applicable: true })
+    }
+
+    await pool.query(
+      `UPDATE inspection_component_rating
+       SET status = 'Inactive', repair_methodology = '', updated_by = ?, updated_on = NOW()
+       WHERE bridge_inspection_id = ?
+         AND component_type = 'subways'
+         AND status = 'Active'
+         AND (rating_id = 0 OR UPPER(COALESCE(repair_methodology, '')) = ?)`,
+      [userId, inspectionId, COMPONENT_NOT_APPLICABLE_MARKER],
+    )
+    await markInspectionSectionNo(pool, inspectionId, INSPECTION_COMPONENT_FLAGS.subways, userId)
+    return res.json({ success: true, not_applicable: false })
+  } catch (e) {
+    console.error(e)
+    return res.status(500).json({ success: false, message: e.message })
   }
 })
 
