@@ -116,10 +116,11 @@ export function blankBoqFields(payload) {
   return payload
 }
 
-/** SET one inspection section flag to Yes (no-op if column missing). */
-export async function markInspectionSectionYes(pool, inspectionId, flagCol, userId = 0) {
+/** SET one inspection section flag to Yes/No (no-op if column missing). */
+export async function markInspectionSectionFlag(pool, inspectionId, flagCol, value = 'Yes', userId = 0) {
   const id = Number(inspectionId || 0)
   const flag = String(flagCol || '').trim()
+  const next = String(value || '').trim().toLowerCase() === 'yes' ? 'Yes' : 'No'
   if (!id || !flag) return false
   try {
     const [cols] = await pool.query(
@@ -134,15 +135,23 @@ export async function markInspectionSectionYes(pool, inspectionId, flagCol, user
     if (!cols.length) return false
     await pool.query(
       `UPDATE bridge_inspection
-       SET \`${flag}\` = 'Yes', updated_by = ?, upadted_on = CURDATE()
+       SET \`${flag}\` = ?, updated_by = ?, upadted_on = CURDATE()
        WHERE bridge_inspection_id = ?`,
-      [Number(userId || 0), id],
+      [next, Number(userId || 0), id],
     )
     return true
   } catch (e) {
-    console.warn('[statusFlags] markInspectionSectionYes failed:', flag, e.message)
+    console.warn('[statusFlags] markInspectionSectionFlag failed:', flag, e.message)
     return false
   }
+}
+
+export async function markInspectionSectionYes(pool, inspectionId, flagCol, userId = 0) {
+  return markInspectionSectionFlag(pool, inspectionId, flagCol, 'Yes', userId)
+}
+
+export async function markInspectionSectionNo(pool, inspectionId, flagCol, userId = 0) {
+  return markInspectionSectionFlag(pool, inspectionId, flagCol, 'No', userId)
 }
 
 /** SET bridge inventory step flag Yes, then refresh form_filled. */
