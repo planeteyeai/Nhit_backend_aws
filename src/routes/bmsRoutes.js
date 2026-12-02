@@ -5943,7 +5943,7 @@ router.post('/inspection/:inspectionId/rating', optionalAuth, async (req, res) =
 })
 
 /** Mark a whole inspection component as Not Applicable (skip form fields + numeric rating). */
-router.post('/inspection/:inspectionId/component_not_applicable', requireAuth, async (req, res) => {
+router.post('/inspection/:inspectionId/component_not_applicable', optionalAuth, async (req, res) => {
   try {
     const inspectionId = Number(req.params.inspectionId || 0)
     const componentType = String(req.body?.component_type || '').trim().toLowerCase()
