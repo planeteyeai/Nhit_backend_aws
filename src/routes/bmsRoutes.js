@@ -4147,10 +4147,58 @@ router.post('/inspection/deletePedestalList', requireAuth, async (req, res) => {
 })
 
 // Pedestal condition list (needed for delete UI parity)
+let pedestalConditionNameColumnReady = false
+async function ensurePedestalConditionNameColumn() {
+  if (pedestalConditionNameColumnReady) return
+  try {
+    const [cols] = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME = 'bearing_and_pedistal_condition'
+         AND COLUMN_NAME = 'pedestal_name'
+       LIMIT 1`,
+    )
+    if (!cols?.length) {
+      await pool.query(
+        `ALTER TABLE bearing_and_pedistal_condition
+         ADD COLUMN pedestal_name VARCHAR(255) NULL AFTER name_of_span`,
+      )
+    }
+    pedestalConditionNameColumnReady = true
+  } catch (e) {
+    console.error('[db] bearing_and_pedistal_condition.pedestal_name ensure:', e.message)
+  }
+}
+
+let pedestalConditionImagesColumnReady = false
+async function ensurePedestalConditionImagesColumn() {
+  if (pedestalConditionImagesColumnReady) return
+  try {
+    const [cols] = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME = 'bearing_and_pedistal_condition'
+         AND COLUMN_NAME = 'images'
+       LIMIT 1`,
+    )
+    if (!cols?.length) {
+      await pool.query(
+        `ALTER TABLE bearing_and_pedistal_condition
+         ADD COLUMN images TEXT NULL AFTER pedestal_name`,
+      )
+    }
+    pedestalConditionImagesColumnReady = true
+  } catch (e) {
+    console.error('[db] bearing_and_pedistal_condition.images ensure:', e.message)
+  }
+}
+
 router.get('/inspection/pedestal_conditions/:inspectionId', optionalAuth, async (req, res) => {
   try {
     const id = Number(req.params.inspectionId || 0)
     if (!id) return res.status(400).json({ message: 'Invalid inspection id' })
+    await ensurePedestalConditionNameColumn()
+    await ensurePedestalConditionImagesColumn()
     const [rows] = await pool.query(
       'SELECT * FROM bearing_and_pedistal_condition WHERE bridge_inspection_id = ? ORDER BY bpc_id ASC',
       [id]
@@ -4175,6 +4223,8 @@ router.post('/inspection/pedestal_conditions/upsert', requireAuth, async (req, r
       return res.json({ success: true, skipped: true })
     }
 
+    await ensurePedestalConditionNameColumn()
+    await ensurePedestalConditionImagesColumn()
     await conn.beginTransaction()
 
     const [bRows] = await conn.query(
@@ -4221,15 +4271,17 @@ router.post('/inspection/pedestal_conditions/upsert', requireAuth, async (req, r
         numeric(row?.pedestal_condition_distance_y),
       ]
       const nameOfSpan = String(row?.name_of_span || '').trim() || null
+      const pedestalName = String(row?.pedestal_name || row?.bearing_and_pedestal_name || '').trim() || null
+      const images = String(row?.images || row?.distress_images || '').trim() || null
       const bpcId = Number(row?.bpc_id || 0)
       if (bpcId > 0) {
         await conn.query(
           `UPDATE bearing_and_pedistal_condition
            SET pedestal_condition = ?, pedestal_condition_length = ?, pedestal_condition_width = ?,
                pedestal_condition_depth = ?, pedestal_condition_distance_x = ?, pedestal_condition_distance_y = ?,
-               name_of_span = ?
+               name_of_span = ?, pedestal_name = ?, images = ?
            WHERE bpc_id = ? AND bridge_inspection_id = ?`,
-          [...conditionValues, nameOfSpan, bpcId, inspectionId]
+          [...conditionValues, nameOfSpan, pedestalName, images, bpcId, inspectionId]
         )
       } else {
         const id = await nextId()
@@ -4237,9 +4289,9 @@ router.post('/inspection/pedestal_conditions/upsert', requireAuth, async (req, r
           `INSERT INTO bearing_and_pedistal_condition
            (bpc_id, bridge_inspection_id, bearing_and_pedistal_id, pedestal_condition,
             pedestal_condition_length, pedestal_condition_width, pedestal_condition_depth,
-            pedestal_condition_distance_x, pedestal_condition_distance_y, created_by, created_on, name_of_span)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), ?)`,
-          [id, inspectionId, bearingAndPedistalId, ...conditionValues, userId, nameOfSpan]
+            pedestal_condition_distance_x, pedestal_condition_distance_y, created_by, created_on, name_of_span, pedestal_name, images)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), ?, ?, ?)`,
+          [id, inspectionId, bearingAndPedistalId, ...conditionValues, userId, nameOfSpan, pedestalName, images]
         )
       }
     }
