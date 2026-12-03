@@ -307,7 +307,7 @@ export const bearingRatingDesc = {
     1: {
       condition: 'Excellent condition',
       description: multiline(`No visible distress/ deterioration observed.
-        Gap between top plate and bottom piston is evenly mainatined (>5mm)
+        Gap between top plate and bottom piston is evenly maintained (>5mm)
         No bearing is found in locked/Jammed condition.
         No corrosion or any part of bearing is found been exposed.
         No damage is been found in adjacent component of Bearings`),
@@ -315,7 +315,7 @@ export const bearingRatingDesc = {
     2: {
       condition: 'Good Condition',
       description: multiline(`No visible distress/ deterioration observed.
-        Gap between top plate and bottom piston is evenly mainatined (>5mm)
+        Gap between top plate and bottom piston is evenly maintained (>5mm)
         No bearing is found in locked/Jammed condition.
         Minor corrosion been found  but none any part of bearing is found been exposed.
         No damage is been found in adjacent component of Bearings.`),
@@ -323,7 +323,7 @@ export const bearingRatingDesc = {
     3: {
       condition: 'Fair condition',
       description: multiline(`Minor visible distress/ deterioration observed.(One or two bolts pop out)
-        Gap between top plate and bottom piston is unevenly mainatined in one direction (<5mm in one direction)
+        Gap between top plate and bottom piston is unevenly maintained in one direction (<5mm in one direction)
         Bearing is found in locked/Jammed condition.
         Minor corrosion been found  but none any part of bearing is found been exposed.
         Minor damage is been found in adjacent component of Bearings.                                     
@@ -332,7 +332,7 @@ export const bearingRatingDesc = {
     4: {
       condition: 'Poor condition',
       description: multiline(`Major visible distress/ deterioration observed.(Bearing bolts found missing)
-        Gap between top plate and bottom piston is unevenly mainatined in both direction (<5mm in both  direction).
+        Gap between top plate and bottom piston is unevenly maintained in both direction (<5mm in both  direction).
         Major bearings are found in locked/Jammed condition.
         Heavy corrosion been found  also elastomer part of bearing is found been exposed.
         Major damage is been found in adjacent component of Bearings.               

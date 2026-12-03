@@ -22,6 +22,7 @@ export const SHOULDER_MATERIAL = {
   '': 'Select Shoulder Material',
   paved: 'Paved',
   unpaved: 'Unpaved',
+  NA: 'NA',
 };
 
 export const BANK_PROTECTION_AND_TYPE = {
