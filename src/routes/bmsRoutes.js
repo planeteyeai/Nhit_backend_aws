@@ -10174,26 +10174,44 @@ router.get('/insar/excel', optionalAuth, async (req, res) => {
 
 /**
  * InSAR workbook — public read for the iframe dashboard.
- * Only from s3://nhitbucket/upload/download/SAR EXCEL DATA/ (chainage required).
+ * Prefer exact S3 key (from /insar/excel find). Fallback: chainage + project + type.
  */
 router.get('/insar/workbook', async (req, res) => {
   try {
+    const exactKey = String(req.query.key || req.query.path || '').trim()
     const chainage = String(req.query.chainage || '').trim()
     const project = String(req.query.project || req.query.projectName || '').trim()
     const structureType = String(
       req.query.structureType || req.query.structure_type || req.query.type || '',
     ).trim()
     const bridgeSide = String(req.query.side || req.query.bridge_side || '').trim()
-    if (!chainage) {
-      return res.status(400).json({
-        success: false,
-        message: 'chainage is required. InSAR Excel is loaded from S3 SAR EXCEL DATA by chainage.',
-        reason: 'missing_chainage',
-      })
-    }
 
-    const { findSarExcelByChainage, readSarExcelBuffer } = await import('../lib/sarExcelData.js')
-    const match = await findSarExcelByChainage(chainage, project, structureType, bridgeSide)
+    const { findSarExcelByChainage, readSarExcelBuffer, SAR_EXCEL_PREFIX } = await import(
+      '../lib/sarExcelData.js'
+    )
+
+    let match = null
+    if (exactKey) {
+      const safe = exactKey.replace(/^\/+/, '')
+      const full = safe.startsWith(SAR_EXCEL_PREFIX) ? safe : `${SAR_EXCEL_PREFIX}${safe}`
+      if (full.startsWith(SAR_EXCEL_PREFIX) && !full.includes('..')) {
+        match = {
+          key: full,
+          file: full.split('/').pop() || 'insar.xlsx',
+          chainageKey: chainage,
+        }
+      }
+    }
+    if (!match?.key) {
+      if (!chainage) {
+        return res.status(400).json({
+          success: false,
+          message: 'key or chainage is required for InSAR Excel workbook.',
+          reason: 'missing_chainage',
+        })
+      }
+      match = await findSarExcelByChainage(chainage, project, structureType, bridgeSide)
+    }
     if (!match?.key) {
       return res.status(404).json({
         success: false,
@@ -10220,7 +10238,7 @@ router.get('/insar/workbook', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Insar-Source', 's3-sar-excel-data')
     res.setHeader('X-Insar-Key', match.key)
-    res.setHeader('X-Insar-Chainage', match.chainageKey || '')
+    res.setHeader('X-Insar-Chainage', match.chainageKey || chainage || '')
     return res.send(buf)
   } catch (e) {
     console.error('[insar/workbook]', e)
