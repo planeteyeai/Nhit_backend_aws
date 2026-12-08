@@ -7007,6 +7007,10 @@ ensureDir(path.join(uploadRoot, 'model_3d'))
 router.get('/sar-reports', optionalAuth, async (req, res) => {
   try {
     const chainage = String(req.query.chainage || '').trim()
+    const project = String(req.query.project || req.query.projectName || '').trim()
+    const structureType = String(
+      req.query.structureType || req.query.structure_type || req.query.type || '',
+    ).trim()
     const keysOnly = ['1', 'true', 'yes'].includes(String(req.query.keys || '').trim().toLowerCase())
     const fileOnly = ['1', 'true', 'yes'].includes(
       String(req.query.fileOnly || req.query.meta || '').trim().toLowerCase()
@@ -7014,12 +7018,12 @@ router.get('/sar-reports', optionalAuth, async (req, res) => {
     if (chainage) {
       // Skip PDF text extract for download / presence lookups.
       if (fileOnly) {
-        const file = await findSarReportByChainage(chainage)
+        const file = await findSarReportByChainage(chainage, project, structureType)
         return res.json({ status: 'success', data: file ? { ...file, points: [] } : null })
       }
-      const report = await extractSarReportByChainage(chainage)
+      const report = await extractSarReportByChainage(chainage, project, structureType)
       if (!report) {
-        const file = await findSarReportByChainage(chainage)
+        const file = await findSarReportByChainage(chainage, project, structureType)
         return res.json({ status: 'success', data: file ? { ...file, points: [] } : null })
       }
       return res.json({ status: 'success', data: report })
@@ -10137,28 +10141,87 @@ const thermalLimit = createFixedWindowRateLimit({
 })
 router.post('/thermal/generate', requireAuth, thermalLimit, thermalGenerateHandler)
 
-/** InSAR workbook — public read so the iframe dashboard can auto-load without JWT. */
+/**
+ * InSAR Excel index from s3://nhitbucket/upload/download/SAR EXCEL DATA/
+ * ?keys=1 → unique chainage keys (for Bridge List button presence)
+ * ?chainage=&project= → matching file metadata
+ */
+router.get('/insar/excel', optionalAuth, async (req, res) => {
+  try {
+    const { listSarExcelFiles, findSarExcelByChainage } = await import('../lib/sarExcelData.js')
+    const chainage = String(req.query.chainage || '').trim()
+    const project = String(req.query.project || req.query.projectName || '').trim()
+    const structureType = String(
+      req.query.structureType || req.query.structure_type || req.query.type || '',
+    ).trim()
+    const bridgeSide = String(req.query.side || req.query.bridge_side || '').trim()
+    const keysOnly = ['1', 'true', 'yes'].includes(String(req.query.keys || '').trim().toLowerCase())
+    if (chainage) {
+      const file = await findSarExcelByChainage(chainage, project, structureType, bridgeSide)
+      return res.json({ status: 'success', data: file })
+    }
+    const files = await listSarExcelFiles()
+    if (keysOnly) {
+      const keys = [...new Set(files.map((f) => f.chainageKey).filter(Boolean))]
+      return res.json({ status: 'success', keys, count: keys.length, totalFiles: files.length })
+    }
+    return res.json({ status: 'success', data: files, count: files.length })
+  } catch (e) {
+    console.error('[insar/excel]', e)
+    return res.status(500).json({ message: e.message || 'Failed to list InSAR Excel files' })
+  }
+})
+
+/**
+ * InSAR workbook — public read for the iframe dashboard.
+ * Only from s3://nhitbucket/upload/download/SAR EXCEL DATA/ (chainage required).
+ */
 router.get('/insar/workbook', async (req, res) => {
   try {
-    const { resolveInsarWorkbook } = await import('../lib/insarWorkbook.js')
-    const refresh = String(req.query.refresh || '') === '1'
-    const file = await resolveInsarWorkbook({ refresh })
-    if (!file?.ok || !file.buf) {
+    const chainage = String(req.query.chainage || '').trim()
+    const project = String(req.query.project || req.query.projectName || '').trim()
+    const structureType = String(
+      req.query.structureType || req.query.structure_type || req.query.type || '',
+    ).trim()
+    const bridgeSide = String(req.query.side || req.query.bridge_side || '').trim()
+    if (!chainage) {
+      return res.status(400).json({
+        success: false,
+        message: 'chainage is required. InSAR Excel is loaded from S3 SAR EXCEL DATA by chainage.',
+        reason: 'missing_chainage',
+      })
+    }
+
+    const { findSarExcelByChainage, readSarExcelBuffer } = await import('../lib/sarExcelData.js')
+    const match = await findSarExcelByChainage(chainage, project, structureType, bridgeSide)
+    if (!match?.key) {
       return res.status(404).json({
         success: false,
-        message:
-          'InSAR workbook not available. SharePoint needs login or an anonymous download URL (INSAR_EXCEL_URL). Place BMS.xlsx under upload/insar/ as fallback.',
-        reason: file?.reason || 'missing',
+        message: `No InSAR Excel found in SAR EXCEL DATA for chainage ${chainage}.`,
+        reason: 's3_missing',
+      })
+    }
+    const buf = await readSarExcelBuffer(match)
+    if (!buf?.length) {
+      return res.status(404).json({
+        success: false,
+        message: `InSAR Excel object empty or unreadable: ${match.key}`,
+        reason: 's3_empty',
       })
     }
     res.setHeader(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
-    res.setHeader('Content-Disposition', 'inline; filename="BMS.xlsx"')
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${String(match.file || 'insar.xlsx').replace(/"/g, '')}"`,
+    )
     res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('X-Insar-Source', file.source || 'unknown')
-    return res.send(file.buf)
+    res.setHeader('X-Insar-Source', 's3-sar-excel-data')
+    res.setHeader('X-Insar-Key', match.key)
+    res.setHeader('X-Insar-Chainage', match.chainageKey || '')
+    return res.send(buf)
   } catch (e) {
     console.error('[insar/workbook]', e)
     return res.status(500).json({ success: false, message: e?.message || 'Failed' })
@@ -10167,25 +10230,16 @@ router.get('/insar/workbook', async (req, res) => {
 
 router.get('/insar/status', async (_req, res) => {
   try {
-    const { resolveInsarWorkbook, inspectInsarWorkbook, INSAR_REMOTE_URL } = await import(
-      '../lib/insarWorkbook.js'
-    )
-    const file = await resolveInsarWorkbook({ refresh: false })
-    if (!file?.ok || !file.buf) {
-      return res.json({
-        success: false,
-        remoteUrl: INSAR_REMOTE_URL,
-        reason: file?.reason || 'missing',
-        message: 'No local/remote workbook loaded',
-      })
-    }
-    const meta = await inspectInsarWorkbook(file.buf)
+    const { listSarExcelFiles, SAR_EXCEL_PREFIX } = await import('../lib/sarExcelData.js')
+    const files = await listSarExcelFiles()
+    const projects = [...new Set(files.map((f) => f.project).filter(Boolean))]
     return res.json({
       success: true,
-      source: file.source,
-      remoteUrl: INSAR_REMOTE_URL,
-      bytes: file.buf.length,
-      ...meta,
+      source: 's3-sar-excel-data',
+      prefix: SAR_EXCEL_PREFIX,
+      count: files.length,
+      projects,
+      keys: [...new Set(files.map((f) => f.chainageKey).filter(Boolean))],
     })
   } catch (e) {
     return res.status(500).json({ success: false, message: e?.message || 'Failed' })
@@ -10194,21 +10248,17 @@ router.get('/insar/status', async (_req, res) => {
 
 router.post('/insar/refresh', requireAuth, async (_req, res) => {
   try {
-    const { resolveInsarWorkbook, inspectInsarWorkbook, INSAR_REMOTE_URL } = await import(
-      '../lib/insarWorkbook.js'
+    const { invalidateSarExcelCatalogCache, listSarExcelFiles, SAR_EXCEL_PREFIX } = await import(
+      '../lib/sarExcelData.js'
     )
-    const file = await resolveInsarWorkbook({ refresh: true })
-    if (!file?.ok || !file.buf) {
-      return res.status(502).json({
-        success: false,
-        remoteUrl: INSAR_REMOTE_URL,
-        reason: file?.reason || 'missing',
-        message:
-          'SharePoint download failed (login HTML). Use an anonymous download link in INSAR_EXCEL_URL, or copy BMS.xlsx to upload/insar/.',
-      })
-    }
-    const meta = await inspectInsarWorkbook(file.buf)
-    return res.json({ success: true, source: file.source, bytes: file.buf.length, ...meta })
+    invalidateSarExcelCatalogCache()
+    const files = await listSarExcelFiles()
+    return res.json({
+      success: true,
+      source: 's3-sar-excel-data',
+      prefix: SAR_EXCEL_PREFIX,
+      count: files.length,
+    })
   } catch (e) {
     return res.status(500).json({ success: false, message: e?.message || 'Failed' })
   }

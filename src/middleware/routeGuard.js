@@ -7,11 +7,19 @@ function isPublicBridgeImageRead(req) {
   return /^\/upload\/bridge_images\/\d+(?:\/[^/]+)?$/.test(path)
 }
 
-/** SAR / LIDAR PDF stream — opened in a new tab without Authorization headers. */
+/**
+ * SAR / LIDAR PDF stream + index/find — Bridge List satellite button opens PDF
+ * in a new tab and needs keys without JWT (same pattern as /insar/excel).
+ */
 function isPublicShmPdfRead(req) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return false
   const path = String(req.path || '').replace(/\/+$/, '') || '/'
-  return path === '/sar-reports/file' || path === '/lidar-reports/file'
+  return (
+    path === '/sar-reports' ||
+    path === '/sar-reports/file' ||
+    path === '/lidar-reports' ||
+    path === '/lidar-reports/file'
+  )
 }
 
 /** Potree octree streaming — potree-core Range GETs; allow without JWT (S3 objects are not secret). */
@@ -40,11 +48,11 @@ function isPublicPotreeRead(req) {
   ].includes(decoded)
 }
 
-/** InSAR workbook bytes for dashboard iframe (no JWT — same pattern as Potree reads). */
+/** InSAR workbook + Excel index for dashboard / Bridge List (no JWT — iframe + keys lookup). */
 function isPublicInsarWorkbook(req) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return false
   const path = String(req.path || '').replace(/\/+$/, '') || '/'
-  return path === '/insar/workbook' || path === '/insar/status'
+  return path === '/insar/workbook' || path === '/insar/status' || path === '/insar/excel'
 }
 
 /** Routes that stay public (login / logout / CORS preflight / public image reads). */

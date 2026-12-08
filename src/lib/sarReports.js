@@ -79,13 +79,88 @@ export async function listSarReportFiles() {
   return catalogInflight
 }
 
-export async function findSarReportByChainage(chainage) {
-  const key = extractChainageKey(chainage)
-  if (!key) return null
+function chainageDigits(value) {
+  return String(value || '')
+    .replace(/\D/g, '')
+    .replace(/^0+/, '')
+}
+
+function normalizeProjectToken(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/lakhandon/g, 'lakhnadon')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function projectMatchScore(folderName, projectName) {
+  const folder = normalizeProjectToken(folderName)
+  const project = normalizeProjectToken(projectName)
+  if (!folder || !project) return 0
+  if (folder === project) return 100
+  if (folder.includes(project) || project.includes(folder)) return 85
+  const folderParts = new Set(folder.split(' ').filter((p) => p.length > 2))
+  const projectParts = project.split(' ').filter((p) => p.length > 2)
+  if (!folderParts.size || !projectParts.length) return 0
+  const hits = projectParts.filter((p) => folderParts.has(p)).length
+  if (!hits) return 0
+  return Math.round((hits / Math.max(folderParts.size, projectParts.length)) * 70)
+}
+
+function structureTypeScore(fileType, hint) {
+  const a = String(fileType || '').toUpperCase()
+  const b = String(hint || '').toUpperCase()
+  if (!a || !b) return 0
+  if (a === b) return 50
+  if (b === 'MA' || b === 'EL') return ['MJB', 'FO', 'VUP', 'ROB'].includes(a) ? 12 : 0
+  if (b === 'MI') return ['MNB', 'SC', 'PUP'].includes(a) ? 12 : 0
+  if (b === 'CV' || b === 'LC') return ['BXC', 'HPC', 'CV'].includes(a) ? 12 : 0
+  return 0
+}
+
+function pickBestSarPdf(matches, { projectName = '', structureType = '' } = {}) {
+  if (!matches?.length) return null
+  if (matches.length === 1) return matches[0]
+  let best = null
+  let bestScore = -1
+  for (const file of matches) {
+    // Prefer non-SAR# duplicate naming slightly.
+    const base = /SAR\d+_/.test(file.file) ? 0 : 5
+    const score =
+      base +
+      projectMatchScore(file.project, projectName) +
+      structureTypeScore(file.structureType, structureType)
+    if (score > bestScore) {
+      best = file
+      bestScore = score
+    }
+  }
+  return best || matches[0]
+}
+
+/**
+ * Match PDF under upload/download/SAR/{project}/{chainage}_SAR_{TYPE}.pdf
+ * using chainage + project folder + structure-type shortcut.
+ */
+export async function findSarReportByChainage(
+  chainage,
+  projectName = '',
+  structureType = '',
+) {
   const files = await listSarReportFiles()
-  const matches = files.filter((f) => f.chainageKey === key)
+  if (!files.length) return null
+  const key = extractChainageKey(chainage)
+  let matches = []
+  if (key) matches = files.filter((f) => f.chainageKey === key)
+  if (!matches.length) {
+    const digits = chainageDigits(key || chainage)
+    if (digits.length >= 4) {
+      matches = files.filter((f) => chainageDigits(f.chainageKey) === digits)
+    }
+  }
   if (!matches.length) return null
-  return matches.find((f) => !/SAR\d+_/.test(f.file)) || matches[0]
+  return pickBestSarPdf(matches, { projectName, structureType })
 }
 
 function firstRange(label, block) {
@@ -321,8 +396,12 @@ function parseSarText(text, meta) {
   }
 }
 
-export async function extractSarReportByChainage(chainage) {
-  const file = await findSarReportByChainage(chainage)
+export async function extractSarReportByChainage(
+  chainage,
+  projectName = '',
+  structureType = '',
+) {
+  const file = await findSarReportByChainage(chainage, projectName, structureType)
   if (!file) return null
   if (extractCache.has(file.file)) return extractCache.get(file.file)
 
