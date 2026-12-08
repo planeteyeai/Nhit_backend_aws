@@ -3574,11 +3574,25 @@ router.get('/boq/distress-data/:inspectionId', async (req, res) => {
       nseTable = []
     }
 
+    // Saved repair methodology for superstructure girder rows (keyed by span + girder name).
+    const girderRepairMethodology = {}
+    try {
+      const [g] = await pool.query(
+        `SELECT distress_key, repair_methodology FROM inspection_repair_methodology_map
+         WHERE bridge_inspection_id = ? AND category = 'structural' AND distress_key LIKE 'g:%'`,
+        [inspectionId]
+      )
+      for (const row of g || []) girderRepairMethodology[row.distress_key] = row.repair_methodology
+    } catch {
+      /* table missing — girders just fall back to suggestions */
+    }
+
     res.json({
       structural: [...structural, ...bearings, ...pedestals],
       nonStructural,
       manual,
       nseTable,
+      girderRepairMethodology,
     })
   } catch (e) {
     res.status(500).json({ message: e.message })
@@ -3791,8 +3805,10 @@ router.get('/inspection/download_pdf/:inspectionId', requireAuth, async (req, re
   }
 })
 
-// PHP parity: bmc/Boq::save_repair_methodology (supports bridge_inspection_distress + non_structural_distress +
-// inspection_component_rating (bearing) + bearing_and_pedistal_condition (pedestal))
+// bmc/Boq::save_repair_methodology — each row is saved into the table it came from.
+// Client sends `source` per row: distress | bearing | pedestal | nse | manual | girder
+// (ids are only unique per table, so guessing the table from the id can hit the wrong row).
+// Without `source` (older clients) the legacy id-guessing order is used.
 router.post('/index.php/bmc/boq/save_repair_methodology', requireAuth, async (req, res) => {
   try {
     const bridgeInspectionId = Number(req.body?.bridge_inspection_id || req.body?.bridgeInspectionId || 0)
@@ -3813,6 +3829,7 @@ router.post('/index.php/bmc/boq/save_repair_methodology', requireAuth, async (re
 
     let savedCount = 0
     const errors = []
+    const uid = req.user?.uid || 0
 
     // Detect bridge_inspection_distress id column
     const [distCols] = await pool.query(
@@ -3828,114 +3845,152 @@ router.post('/index.php/bmc/boq/save_repair_methodology', requireAuth, async (re
           ? 'id'
           : 'id'
 
+    // Each saver returns true (saved), false (no such row) — and throws on SQL errors.
+    const saveDistress = async (id, rm) => {
+      const [rows] = await pool.query(
+        `SELECT 1 FROM bridge_inspection_distress WHERE \`${distressIdCol}\` = ? AND bridge_inspection_id = ? LIMIT 1`,
+        [id, bridgeInspectionId]
+      )
+      if (!rows[0]) return false
+      await pool.query(
+        `UPDATE bridge_inspection_distress SET repair_methodology = ?
+         WHERE \`${distressIdCol}\` = ? AND bridge_inspection_id = ?`,
+        [rm, id, bridgeInspectionId]
+      )
+      return true
+    }
+    const saveBearing = async (id, rm) => {
+      const [rows] = await pool.query(
+        `SELECT repair_methodology FROM inspection_component_rating WHERE id = ? AND bridge_inspection_id = ? LIMIT 1`,
+        [id, bridgeInspectionId]
+      )
+      if (!rows[0]) return false
+      // Never overwrite the "not applicable" marker used by the bearing rating form.
+      if (String(rows[0].repair_methodology ?? '').trim().toUpperCase() === COMPONENT_NOT_APPLICABLE_MARKER) {
+        return true
+      }
+      await pool.query(
+        `UPDATE inspection_component_rating SET repair_methodology = ?, updated_by = ?, updated_on = NOW()
+         WHERE id = ? AND bridge_inspection_id = ?`,
+        [rm, uid, id, bridgeInspectionId]
+      )
+      return true
+    }
+    const savePedestal = async (id, rm) => {
+      const [rows] = await pool.query(
+        `SELECT 1 FROM bearing_and_pedistal_condition WHERE bpc_id = ? AND bridge_inspection_id = ? LIMIT 1`,
+        [id, bridgeInspectionId]
+      )
+      if (!rows[0]) return false
+      await pool.query(
+        `UPDATE bearing_and_pedistal_condition SET repair_methodology = ?
+         WHERE bpc_id = ? AND bridge_inspection_id = ?`,
+        [rm, id, bridgeInspectionId]
+      )
+      return true
+    }
+    const saveNse = async (id, rm) => {
+      const [rows] = await pool.query(
+        `SELECT 1 FROM non_structural_elements WHERE non_structural_element_id = ? AND bridge_inspection_id = ? LIMIT 1`,
+        [id, bridgeInspectionId]
+      )
+      if (!rows[0]) return false
+      await pool.query(
+        `UPDATE non_structural_elements SET repair_methodology = ?, updated_by = ?, updated_on = NOW()
+         WHERE non_structural_element_id = ? AND bridge_inspection_id = ?`,
+        [rm, uid, id, bridgeInspectionId]
+      )
+      return true
+    }
+    const saveManual = async (id, rm) => {
+      const [rows] = await pool.query(
+        `SELECT 1 FROM manual_distress WHERE id = ? AND bridge_inspection_id = ? LIMIT 1`,
+        [id, bridgeInspectionId]
+      )
+      if (!rows[0]) return false
+      await pool.query(
+        `UPDATE manual_distress SET repair_methodology = ?, updated_on = NOW()
+         WHERE id = ? AND bridge_inspection_id = ?`,
+        [rm, id, bridgeInspectionId]
+      )
+      return true
+    }
+    // Girder rows are re-created whenever girders are saved (new sg_id), so their
+    // methodology is keyed by span + girder name in inspection_repair_methodology_map.
+    const saveGirder = async (key, rm) => {
+      const k = String(key || '').trim()
+      if (!k.startsWith('g:') || k.length > 64) return false
+      const [rows] = await pool.query(
+        `SELECT id FROM inspection_repair_methodology_map
+         WHERE bridge_inspection_id = ? AND category = 'structural' AND distress_key = ? LIMIT 1`,
+        [bridgeInspectionId, k]
+      )
+      if (rows[0]) {
+        await pool.query(`UPDATE inspection_repair_methodology_map SET repair_methodology = ? WHERE id = ?`, [
+          rm,
+          rows[0].id,
+        ])
+      } else {
+        await pool.query(
+          `INSERT INTO inspection_repair_methodology_map (bridge_inspection_id, category, distress_key, repair_methodology)
+           VALUES (?, 'structural', ?, ?)`,
+          [bridgeInspectionId, k, rm]
+        )
+      }
+      return true
+    }
+
     for (const item of repairMethodologies) {
       const rawId = item?.id ?? item?.distress_id ?? ''
       const id = Number(String(rawId).trim())
-      if (!id) continue
-
+      const source = String(item?.source || '').trim().toLowerCase()
       const tableType = String(item?.table_type || item?.tableType || '')
       const newRm = normalizeRm(item?.repair_methodology ?? item?.repairMethodology ?? '')
+      const label = source === 'girder' ? String(item?.distress_key || '') : `id=${id}`
 
-      // bridge_inspection_distress (includes former non_structural_distress rows)
       try {
-        const [dRows] = await pool.query(
-          `SELECT repair_methodology FROM bridge_inspection_distress
-           WHERE \`${distressIdCol}\` = ? AND bridge_inspection_id = ? LIMIT 1`,
-          [id, bridgeInspectionId]
-        )
-        if (dRows[0]) {
-          const existing = String(dRows[0].repair_methodology ?? '').trim()
-          if (existing !== newRm) {
-            await pool.query(
-              `UPDATE bridge_inspection_distress SET repair_methodology = ?
-               WHERE \`${distressIdCol}\` = ? AND bridge_inspection_id = ?`,
-              [newRm, id, bridgeInspectionId]
-            )
-            savedCount++
+        let ok = false
+        switch (source) {
+          case 'girder':
+            ok = await saveGirder(item?.distress_key, newRm)
+            break
+          case 'distress':
+            ok = id ? await saveDistress(id, newRm) : false
+            break
+          case 'bearing':
+            ok = id ? await saveBearing(id, newRm) : false
+            break
+          case 'pedestal':
+            ok = id ? await savePedestal(id, newRm) : false
+            break
+          case 'nse':
+            ok = id ? await saveNse(id, newRm) : false
+            break
+          case 'manual':
+            ok = id ? await saveManual(id, newRm) : false
+            break
+          default: {
+            // Legacy clients: guess the table from table_type, then fall back to id lookups.
+            if (!id) break
+            if (/bearing/i.test(tableType)) ok = await saveBearing(id, newRm)
+            else if (/pedestal/i.test(tableType)) ok = await savePedestal(id, newRm)
+            if (!ok) ok = await saveDistress(id, newRm)
+            if (!ok) ok = await saveNse(id, newRm)
+            break
           }
-          continue
         }
+        if (ok) savedCount += 1
+        else errors.push(`No matching ${source || 'record'} found for ${label}`)
       } catch (e) {
-        // ignore and fall through
+        errors.push(`Could not save ${source || 'record'} ${label}: ${e.message}`)
       }
-
-      // 3) Bearing (inspection_component_rating)
-      // PHP checks table_type indicates Bearing; we also attempt update by id anyway
-      try {
-        const [bRows] = await pool.query(
-          `SELECT repair_methodology FROM inspection_component_rating
-           WHERE id = ? AND bridge_inspection_id = ? LIMIT 1`,
-          [id, bridgeInspectionId]
-        )
-        if (bRows[0] || /bearing/i.test(tableType)) {
-          const existing = String(bRows[0]?.repair_methodology ?? '').trim()
-          if (existing !== newRm) {
-            await pool.query(
-              `UPDATE inspection_component_rating SET repair_methodology = ?, updated_by = ?, updated_on = NOW()
-               WHERE id = ? AND bridge_inspection_id = ?`,
-              [newRm, req.user?.uid || 0, id, bridgeInspectionId]
-            )
-            savedCount++
-          }
-          continue
-        }
-      } catch (e) {
-        // ignore and fall through
-      }
-
-      // 4) Pedestal (bearing_and_pedistal_condition)
-      try {
-        const [pRows] = await pool.query(
-          `SELECT repair_methodology FROM bearing_and_pedistal_condition
-           WHERE bpc_id = ? AND bridge_inspection_id = ? LIMIT 1`,
-          [id, bridgeInspectionId]
-        )
-        if (pRows[0] || /pedestal/i.test(tableType)) {
-          const existing = String(pRows[0]?.repair_methodology ?? '').trim()
-          if (existing !== newRm) {
-            await pool.query(
-              `UPDATE bearing_and_pedistal_condition SET repair_methodology = ?, updated_by = ?, updated_on = NOW()
-               WHERE bpc_id = ? AND bridge_inspection_id = ?`,
-              [newRm, req.user?.uid || 0, id, bridgeInspectionId]
-            )
-            savedCount++
-          }
-          continue
-        }
-      } catch (e) {
-        // ignore and fall through
-      }
-
-      // 5) manual_distress
-      try {
-        const [mRows] = await pool.query(
-          `SELECT repair_methodology FROM manual_distress
-           WHERE id = ? AND bridge_inspection_id = ? LIMIT 1`,
-          [id, bridgeInspectionId]
-        )
-        if (mRows[0]) {
-          const existing = String(mRows[0].repair_methodology ?? '').trim()
-          if (existing !== newRm) {
-            await pool.query(
-              `UPDATE manual_distress SET repair_methodology = ?, updated_on = NOW()
-               WHERE id = ? AND bridge_inspection_id = ?`,
-              [newRm, id, bridgeInspectionId]
-            )
-            savedCount++
-          }
-          continue
-        }
-      } catch {
-        // ignore and fall through
-      }
-
-      errors.push(`No matching record found for id=${id}`)
     }
 
     return res.json({
       status: 'success',
       saved_count: savedCount,
-      message: 'Repair methodology saved',
+      failed_count: errors.length,
+      message: errors.length ? 'Repair methodology saved with some errors' : 'Repair methodology saved',
       errors,
     })
   } catch (e) {

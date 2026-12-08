@@ -57,6 +57,118 @@ function pad16(arr) {
   return out
 }
 
+const THIN_BORDER = {
+  top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+  left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+  bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+  right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+}
+
+function sheetHeader(ws, payload, titleText, cols) {
+  const title = ws.addRow([titleText])
+  ws.mergeCells(title.number, 1, title.number, cols)
+  title.height = 24
+  styleFill(title, HEADER_BLUE)
+  styleFont(title, { bold: true, size: 14, color: { argb: WHITE } })
+  title.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' }
+
+  const ident = payload.identity || payload.bridge?.bridge_identity_no || ''
+  const project = payload.bridge?.project_name || ''
+  const lines = [
+    ident ? `Bridge Identity No: ${ident}${payload.bridge?.highway_no ? `  ·  Highway No: ${payload.bridge.highway_no}` : ''}` : '',
+    project ? `Project: ${project}` : '',
+  ].filter(Boolean)
+  for (const text of lines) {
+    const r = ws.addRow([text])
+    ws.mergeCells(r.number, 1, r.number, cols)
+    styleFont(r, { italic: true, size: 10 })
+  }
+  ws.addRow([])
+}
+
+function borderRange(ws, fromRow, toRow, cols) {
+  for (let r = fromRow; r <= toRow; r += 1) {
+    const row = ws.getRow(r)
+    for (let c = 1; c <= cols; c += 1) {
+      const cellRef = row.getCell(c)
+      cellRef.border = THIN_BORDER
+      cellRef.alignment = { ...(cellRef.alignment || {}), wrapText: true, vertical: 'middle' }
+    }
+  }
+}
+
+function addMeasurementSheet(wb, payload, measurements) {
+  const COLS_MS = 7
+  const ws = wb.addWorksheet('Measurement Sheet', {
+    pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, paperSize: 9 },
+  })
+  ws.columns = [{ width: 70 }, { width: 10 }, { width: 10 }, { width: 12 }, { width: 12 }, { width: 12 }, { width: 14 }]
+  sheetHeader(ws, payload, 'Measurement Sheet', COLS_MS)
+
+  const first = ws.rowCount + 1
+  const head = ws.addRow(['Description', 'Nos.', 'Unit', 'Length', 'Breadth', 'Height', 'Quantity'])
+  styleFill(head, 'FFE2E8F0')
+  styleFont(head, { bold: true, size: 10 })
+
+  for (const m of measurements) {
+    const t = ws.addRow([
+      `Item No. ${m.itemNo || ''} – ${m.title || ''}${m.sub ? `\n${m.sub}` : ''}`,
+      '',
+      m.unit,
+      '',
+      '',
+      '',
+      '',
+    ])
+    t.height = m.sub ? 36 : 22
+    styleFont(t, { bold: true, size: 10 })
+    t.getCell(3).alignment = { horizontal: 'center', vertical: 'middle' }
+
+    ws.addRow(['Span –', '', '', '', '', '', m.spanTotal]).getCell(7).alignment = { horizontal: 'right' }
+    ws.addRow(['Adding 10% extra', '', '', '', '', '', m.extra10]).getCell(7).alignment = { horizontal: 'right' }
+    const tot = ws.addRow(['', '', '', '', '', '', m.totalWithExtra])
+    tot.getCell(7).alignment = { horizontal: 'right' }
+    styleFont(tot, { bold: true })
+    const rnd = ws.addRow(['', '', '', '', '', '', m.roundedQty])
+    rnd.getCell(7).alignment = { horizontal: 'right' }
+    styleFont(rnd, { bold: true, size: 11 })
+    styleFill(rnd, 'FFFEF9C3')
+  }
+  borderRange(ws, first, ws.rowCount, COLS_MS)
+}
+
+function addLineItemsSheet(wb, payload, lineItems) {
+  const COLS_LI = 7
+  const ws = wb.addWorksheet('Line Items', {
+    pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1, paperSize: 9 },
+  })
+  ws.columns = [{ width: 8 }, { width: 70 }, { width: 32 }, { width: 10 }, { width: 14 }, { width: 12 }, { width: 24 }]
+  sheetHeader(ws, payload, 'Line Items', COLS_LI)
+
+  const first = ws.rowCount + 1
+  const head = ws.addRow(['S.No', 'Item Description', 'Short Description', 'Unit', 'Quantity', 'Rate', 'Remarks'])
+  styleFill(head, 'FFE2E8F0')
+  styleFont(head, { bold: true, size: 10 })
+
+  for (const item of lineItems) {
+    if (item.visible === false) continue
+    const r = ws.addRow([
+      item.item_no,
+      `${item.title || ''}${item.sub ? `\n${item.sub}` : ''}`,
+      item.short_name,
+      item.unit,
+      item.qty,
+      item.rate || '',
+      item.remarks || '',
+    ])
+    r.height = item.sub ? 36 : 22
+    r.getCell(1).alignment = { horizontal: 'center', vertical: 'middle' }
+    r.getCell(4).alignment = { horizontal: 'center', vertical: 'middle' }
+    r.getCell(5).alignment = { horizontal: 'right', vertical: 'middle' }
+  }
+  borderRange(ws, first, ws.rowCount, COLS_LI)
+}
+
 /**
  * Build a full BOQ workbook matching the on-screen table:
  * Bridge info → Distress + BOQ Measurement → Measurement Sheet → Line Items
@@ -373,6 +485,11 @@ export async function buildBoqExcelBuffer(payload = {}) {
   }
 
   applyBorders(ws, start, ws.rowCount)
+
+  // Same Measurement Sheet and Line Items, also as their own worksheets (main "BOQ" sheet is unchanged).
+  addMeasurementSheet(wb, payload, measurements)
+  addLineItemsSheet(wb, payload, lineItems)
+
   const buf = await wb.xlsx.writeBuffer()
   return Buffer.from(buf)
 }
