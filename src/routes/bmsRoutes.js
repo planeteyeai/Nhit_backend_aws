@@ -4511,6 +4511,10 @@ router.post('/inspection/superstructure_span/upsert', requireAuth, async (req, r
     }
 
     const cfg = INSPECTION_COMPONENTS.superstructure
+    await ensureSuperstructureGirderMaterialsColumn(cfg.table)
+    if (Array.isArray(dataObj.girder_materials)) {
+      dataObj.girder_materials = JSON.stringify(dataObj.girder_materials.map((m) => String(m ?? '').trim()))
+    }
     const [metaRows] = await pool.query(
       `SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT, DATA_TYPE, COLUMN_TYPE
        FROM information_schema.COLUMNS
@@ -4577,6 +4581,29 @@ router.post('/inspection/superstructure_span/upsert', requireAuth, async (req, r
     return res.status(500).json({ success: false, message: e.message })
   }
 })
+
+let superstructureGirderMaterialsColumnReady = false
+async function ensureSuperstructureGirderMaterialsColumn(table) {
+  if (superstructureGirderMaterialsColumnReady) return true
+  try {
+    const [cols] = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME = ?
+         AND COLUMN_NAME = 'girder_materials'
+       LIMIT 1`,
+      [table],
+    )
+    if (!cols?.length) {
+      await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN girder_materials TEXT NULL`)
+    }
+    superstructureGirderMaterialsColumnReady = true
+    return true
+  } catch (e) {
+    console.error('[db] superstructure.girder_materials ensure:', e.message)
+    return false
+  }
+}
 
 let girderNameOfSpanColumnReady = false
 async function ensureGirderNameOfSpanColumn() {

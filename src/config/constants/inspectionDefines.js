@@ -403,11 +403,31 @@ export const FUNCTIONING_PEDESTAL = {
 };
 
 export const TYPE_OF_SPAN = {
-  'T-Beam': 'T-Beam',
+  'Floor Beam': 'Floor Beam',
+  'T-Beam Girder': 'T-Beam Girder',
+  'T-Beam Slab': 'T-Beam Slab',
+  'Arch Girder': 'Arch Girder',
+  'Solid Slab': 'Solid Slab',
+  'Deck Slab': 'Deck Slab',
+  'Girder with Deck Slab': 'Girder with Deck Slab',
   'I-Girder': 'I-Girder',
-  Slab: 'Slab',
-  'Box – Girder': 'Box – Girder',
-  Arche: 'Arche',
+  'Voided Slab': 'Voided Slab',
+  'Segmental box girder with Deck Slab': 'Segmental box girder with Deck Slab',
+  'Box- Girder': 'Box- Girder',
+  'Box Girder with Deck Slab': 'Box Girder with Deck Slab',
+  'Multiple Box Beam or Girder': 'Multiple Box Beam or Girder',
+  'Single Box Beam or Girder': 'Single Box Beam or Girder',
+  'Frame Structure': 'Frame Structure',
+  Orthotropic: 'Orthotropic',
+  'Truss - Deck': 'Truss - Deck',
+  'Truss - Thru': 'Truss - Thru',
+  'Arch - Deck': 'Arch - Deck',
+  'Arch - Thru': 'Arch - Thru',
+  Suspension: 'Suspension',
+  'Stayed Girder': 'Stayed Girder',
+  'Box Structure': 'Box Structure',
+  Tunnel: 'Tunnel',
+  'Channel Beam': 'Channel Beam',
 };
 
 export const STRUCTURAL_SYSTEM = {
@@ -458,12 +478,15 @@ export const EXPANSION_CONDITION_A1 = {
 
 export const EXPANSION_CONDITION_A2 = { ...EXPANSION_CONDITION_A1 };
 
-export const FUNCTIONING_A1 = {
-  NA: 'NA',
-  'Good in condition': 'Good in condition',
-  'Type of distress observed': 'Type of distress observed',
-  'Not Applicable': 'Not Applicable',
-};
+const FUNCTIONING_A1_VALUES = [
+  'NA',
+  'No damage to wearing course; normal expansion gap; free joint movement; no bumping or jerking and no excessive noise.',
+  'Minor cracks visible on wearing course; slight variation in expansion gap; minor noise during vehicle movement.',
+  'Major cracks visible on wearing course; abnormal expansion gap width; noticeable bumping or jerking and excessive noise.',
+  'Major damage and cracks visible on wearing course; expansion gap obstructed; restricted or locked-in joint movement; heavy bumping or jerking and excessive noise.',
+];
+
+export const FUNCTIONING_A1 = Object.fromEntries(FUNCTIONING_A1_VALUES.map((v) => [v, v]));
 
 export const FUNCTIONING_A2 = { ...FUNCTIONING_A1 };
 
@@ -488,13 +511,15 @@ export const CHECK_SECURENESS_OF_THE_JOINTS_A2 = {
   ...CHECK_SECURENESS_OF_THE_JOINTS_A1,
 };
 
-export const TOP_SLIDING_PLATE_A1 = {
-  NA: 'NA',
-  'Good in condition': 'Good in condition',
-  'Type of distress observed': 'Type of distress observed',
-  'Not Visible': 'Not Visible',
-  'Not Applicable': 'Not Applicable',
-};
+const TOP_SLIDING_PLATE_A1_VALUES = [
+  'NA',
+  'No visible corrosion; protective coating intact; welds continuous and intact; sliding plate properly positioned, aligned and securely fixed.',
+  'Minor surface corrosion or localized protective-coating damage; no visible weld cracks or separation; plate remains properly positioned and secure.',
+  'Moderate to heavy corrosion; visible weld cracks or partial weld separation; localized plate distortion, displacement or looseness.',
+  'Severe corrosion or section loss; broken or separated welds; damaged anchorage or fixing arrangements; plate significantly distorted, displaced or detached.',
+];
+
+export const TOP_SLIDING_PLATE_A1 = Object.fromEntries(TOP_SLIDING_PLATE_A1_VALUES.map((v) => [v, v]));
 
 export const TOP_SLIDING_PLATE_A2 = { ...TOP_SLIDING_PLATE_A1 };
 

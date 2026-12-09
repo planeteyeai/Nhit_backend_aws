@@ -8,6 +8,20 @@ const o = (v, l) => ({ value: v, label: l ?? v })
 const s = (...vals) => vals.map((v) => o(v, v))
 
 const NA = [o('NA', 'NA')]
+
+const EXPANSION_FUNCTIONING = [
+  'No damage to wearing course; normal expansion gap; free joint movement; no bumping or jerking and no excessive noise.',
+  'Minor cracks visible on wearing course; slight variation in expansion gap; minor noise during vehicle movement.',
+  'Major cracks visible on wearing course; abnormal expansion gap width; noticeable bumping or jerking and excessive noise.',
+  'Major damage and cracks visible on wearing course; expansion gap obstructed; restricted or locked-in joint movement; heavy bumping or jerking and excessive noise.',
+]
+
+const EXPANSION_TOP_SLIDING_PLATE = [
+  'No visible corrosion; protective coating intact; welds continuous and intact; sliding plate properly positioned, aligned and securely fixed.',
+  'Minor surface corrosion or localized protective-coating damage; no visible weld cracks or separation; plate remains properly positioned and secure.',
+  'Moderate to heavy corrosion; visible weld cracks or partial weld separation; localized plate distortion, displacement or looseness.',
+  'Severe corrosion or section loss; broken or separated welds; damaged anchorage or fixing arrangements; plate significantly distorted, displaced or detached.',
+]
 const sel = (label, ...vals) => [o('', label), ...s(...vals)]
 
 export const INSPECTION_DROPDOWNS = {
@@ -59,14 +73,14 @@ export const INSPECTION_DROPDOWNS = {
     expansion_type_a2: [...NA, ...s('Buried joint', 'Filler joint', 'Asphaltic plug joint', 'Compression seal joint', 'Single strip/box seal joint', 'Reinforced elastomeric joints', 'Modular strip/box seal joint', 'Finger joints', 'Reinforced coupled elastomeric joint')],
     expansion_condition_a1: [...NA, ...s('Misalignment of joint , debris, Accumulation of soil/ dirt are observed', 'Misalignment of joint is observed', 'debris is observed', 'Accumulation of soil/ dirt is observed', 'Expansion joint is buried with bituminous layer')],
     expansion_condition_a2: [...NA, ...s('Misalignment of joint , debris, Accumulation of soil/ dirt are observed', 'Misalignment of joint is observed', 'debris is observed', 'Accumulation of soil/ dirt is observed', 'Expansion joint is buried with bituminous layer')],
-    functioning_a1: [...NA, ...s('Good in condition', 'Type of distress observed', 'Not Applicable')],
-    functioning_a2: [...NA, ...s('Good in condition', 'Type of distress observed', 'Not Applicable')],
+    functioning_a1: [...NA, ...s(...EXPANSION_FUNCTIONING)],
+    functioning_a2: [...NA, ...s(...EXPANSION_FUNCTIONING)],
     sealing_material_a1: [...NA, ...s('Good in condition', 'Sealing material damaged', 'Not Applicable')],
     sealing_material_a2: [...NA, ...s('Good in condition', 'Sealing material damaged', 'Not Applicable')],
     check_secureness_of_the_joints_a1: [...NA, ...s('Secured', 'Unsecured', 'Not Visible', 'Not Applicable')],
     check_secureness_of_the_joints_a2: [...NA, ...s('Secured', 'Unsecured', 'Not Visible', 'Not Applicable')],
-    top_sliding_plate_a1: [...NA, ...s('Good in condition', 'Type of distress observed', 'Not Visible', 'Not Applicable')],
-    top_sliding_plate_a2: [...NA, ...s('Good in condition', 'Type of distress observed', 'Not Visible', 'Not Applicable')],
+    top_sliding_plate_a1: [...NA, ...s(...EXPANSION_TOP_SLIDING_PLATE)],
+    top_sliding_plate_a2: [...NA, ...s(...EXPANSION_TOP_SLIDING_PLATE)],
     locking_of_joints_a1: [...NA, ...s('Interlocked', 'Joint Is improperly locked as Locking Teeth is Damaged', 'Expansion joint is buried with bituminous layer', 'Not Applicable')],
     locking_of_joints_a2: [...NA, ...s('Interlocked', 'Joint Is improperly locked as Locking Teeth is Damaged', 'Expansion joint is buried with bituminous layer', 'Not Applicable')],
     derbis_in_joints_a1: [...NA, ...s('Expansion joint is buried with bituminous layer', 'Debris observed in joints', 'No debris observed in joints')],
