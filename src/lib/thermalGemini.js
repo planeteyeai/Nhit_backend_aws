@@ -1,10 +1,11 @@
 const ALLOWED_MODELS = new Set([
+  'gemini-3.5-flash',
   'gemini-2.5-flash',
   'gemini-2.5-flash-image',
   'gemini-3-flash-preview',
 ])
 
-const DEFAULT_MODEL = 'gemini-2.5-flash'
+const DEFAULT_MODEL = 'gemini-3.5-flash'
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
 
 function getGeminiApiKey() {
