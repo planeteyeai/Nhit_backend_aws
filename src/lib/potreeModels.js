@@ -190,7 +190,17 @@ export async function findPotreeModelByChainage(chainage) {
   const key = extractChainageKey(chainage)
   if (!key) return null
   const models = await listPotreeModels()
-  return models.find((m) => m.chainageKey === key) || null
+  const exact = models.find((m) => m.chainageKey === key)
+  if (exact) return exact
+  // Fallback: leaf/folder embeds same km+m with '-' (e.g. rob-658-031…)
+  const m = String(key).match(/^(\d+)\+(\d+)$/)
+  if (!m) return null
+  const a = Number(m[1])
+  const b = Number(m[2])
+  const needle = new RegExp(`(?:^|[^0-9])${a}[_+-]0*${b}(?:[^0-9]|$)`, 'i')
+  return (
+    models.find((mod) => needle.test(mod.folder) || needle.test(mod.name || '')) || null
+  )
 }
 
 export async function streamPotreeFile(res, folder, file, rangeHeader) {

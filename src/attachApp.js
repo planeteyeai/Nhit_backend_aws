@@ -9,6 +9,7 @@ import { pool } from './config/db.js'
 import { ensureBridgeInspectionDistressColumns, ensureNonStructuralDistressTable } from './lib/nonStructuralDistressDb.js'
 import diagnosticsRoutes from './routes/index.js'
 import bmsRoutes from './routes/bmsRoutes.js'
+import distressRoutes from './routes/distressRoutes.js'
 import { diagGuard } from './middleware/diagGuard.js'
 import { requireAuth } from './middleware/auth.js'
 import {
@@ -333,6 +334,9 @@ export async function attachBmsApp(app) {
     })
   })
 
+  // Mount before bmsRoutes so productionRouteGuard does not 401 these first.
+  app.use('/api', distressRoutes)
+  app.use('/', distressRoutes)
   app.use('/api', bmsRoutes)
   app.use('/api/diag', diagGuard, diagnosticsRoutes)
   app.use('/', bmsRoutes)
