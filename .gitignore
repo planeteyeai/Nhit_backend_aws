@@ -120,8 +120,3 @@ upload/**
 
 # Local fallback store for viewer Object Removal / Distress records (S3 is used when AWS is configured)
 data/pointcloud-inspection/
-
-# Distress analysis local cache/jobs and sample LAS files (multi-GB, never commit)
-tmp/
-/*.las
-/*.laz

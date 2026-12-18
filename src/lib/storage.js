@@ -147,19 +147,6 @@ export async function objectExists(key) {
   }
 }
 
-/** HEAD ContentLength in bytes, or 0 if missing. */
-export async function objectSizeBytes(key) {
-  const client = getClient()
-  const k = toObjectKey(key)
-  if (!client || !k) return 0
-  try {
-    const head = await client.send(new HeadObjectCommand({ Bucket: bucketName(), Key: k }))
-    return Number(head.ContentLength) || 0
-  } catch {
-    return 0
-  }
-}
-
 export function getS3Client() {
   return getClient()
 }
@@ -515,7 +502,6 @@ export async function downloadObjectToFile(key, localPath, options = {}) {
   if (!client || !k) return false
 
   const maxAttempts = Math.max(1, Number(options.maxAttempts || 12) || 12)
-  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : 0
   fs.mkdirSync(path.dirname(localPath), { recursive: true })
 
   let totalBytes = 0
@@ -526,13 +512,6 @@ export async function downloadObjectToFile(key, localPath, options = {}) {
     return false
   }
   if (!totalBytes) return false
-  if (maxBytes > 0 && totalBytes > maxBytes) {
-    const err = new Error(
-      `Object is ${(totalBytes / (1024 * 1024 * 1024)).toFixed(2)} GB; exceeds limit of ${(maxBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`,
-    )
-    err.code = 'LAS_TOO_LARGE'
-    throw err
-  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const already = fs.existsSync(localPath) ? fs.statSync(localPath).size : 0

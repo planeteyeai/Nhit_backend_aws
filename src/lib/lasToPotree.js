@@ -140,12 +140,7 @@ export async function listPendingLasConversions() {
   return pending
 }
 
-/**
- * Convert a local LAS/LAZ file to Potree and upload under upload/potree/.
- * @param {string} localLasPath
- * @param {{ sourceS3Key?: string, folderHint?: string, skipClassifier?: boolean, converterPath?: string }} options
- */
-export async function convertLocalLasFile(localLasPath, options = {}) {
+export async function convertLasFileFromS3(s3Key, options = {}) {
   const converterPath = options.converterPath || defaultConverterPath()
   if (!converterPath || !fs.existsSync(converterPath)) {
     throw new Error(
@@ -153,37 +148,37 @@ export async function convertLocalLasFile(localLasPath, options = {}) {
         'Install PotreeConverter or set POTREE_CONVERTER_PATH when running npm run potree:convert'
     )
   }
-  if (!localLasPath || !fs.existsSync(localLasPath)) {
-    throw new Error(`Local LAS not found: ${localLasPath || '(empty)'}`)
-  }
 
-  const sourceKey = String(options.sourceS3Key || '').trim()
-  const fileName = path.basename(localLasPath)
-  const modelFolder =
-    String(options.folderHint || '').trim() || lasFileToPotreeFolderName(fileName)
-  const chainageKey = extractChainageKey(fileName) || extractChainageKey(sourceKey)
-  const relative = sourceKey.replace(/^upload\/model_3d(_distress)?\//i, '')
+  const fileName = path.basename(s3Key)
+  const modelFolder = lasFileToPotreeFolderName(fileName)
+  const chainageKey = extractChainageKey(fileName)
+  // Prefer source project folder from upload/model_3d/{Project}/file.las when present
+  const relative = String(s3Key || '').replace(/^upload\/model_3d\//i, '')
   const sourceProject = relative.includes('/') ? relative.split('/')[0].trim() : ''
   const project =
     resolvePotreeProject(chainageKeyToKm(chainageKey), { alreadyUnderProject: sourceProject }) ||
     resolvePotreeProject(chainageKeyToKm(chainageKey))
   const folderName = project ? `${project}/${modelFolder}` : modelFolder
-
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bms-potree-'))
+  const localLas = path.join(workRoot, fileName)
   const outputDir = path.join(workRoot, 'output')
   fs.mkdirSync(outputDir, { recursive: true })
 
   try {
-    console.log(`[potree] converting local ${fileName} → upload/potree/${folderName}/`)
-    await runPotreeConverter(converterPath, localLasPath, outputDir)
+    console.log(`[potree] downloading ${s3Key}`)
+    if (!(await downloadObjectToFile(s3Key, localLas))) {
+      throw new Error(`Failed to download ${s3Key}`)
+    }
+
+    console.log(`[potree] converting ${fileName} â†’ upload/potree/${folderName}/`)
+    await runPotreeConverter(converterPath, localLas, outputDir)
 
     const potreeDir = resolvePotreeOutputDir(outputDir)
-    if (!options.skipClassifier) {
-      try {
-        await require('../pointcloudViewer/lib/classifyRunner.js').runClassifier(potreeDir)
-      } catch (e) {
-        console.warn('[potree] classifier error (ignored):', e?.message || e)
-      }
+    // Bridge component classification of this NEW octree; never fails the conversion.
+    try {
+      await require('../pointcloudViewer/lib/classifyRunner.js').runClassifier(potreeDir)
+    } catch (e) {
+      console.warn('[potree] classifier error (ignored):', e?.message || e)
     }
     await uploadPotreeOutput(potreeDir, folderName)
     invalidatePotreeCatalogCache()
@@ -195,25 +190,6 @@ export async function convertLocalLasFile(localLasPath, options = {}) {
       project: project || '',
       s3Prefix: `${POTREE_BUCKET_PREFIX}${folderName}/`,
     }
-  } finally {
-    fs.rmSync(workRoot, { recursive: true, force: true })
-  }
-}
-
-export async function convertLasFileFromS3(s3Key, options = {}) {
-  const fileName = path.basename(s3Key)
-  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bms-potree-dl-'))
-  const localLas = path.join(workRoot, fileName)
-
-  try {
-    console.log(`[potree] downloading ${s3Key}`)
-    if (!(await downloadObjectToFile(s3Key, localLas))) {
-      throw new Error(`Failed to download ${s3Key}`)
-    }
-    return await convertLocalLasFile(localLas, {
-      ...options,
-      sourceS3Key: s3Key,
-    })
   } finally {
     fs.rmSync(workRoot, { recursive: true, force: true })
   }

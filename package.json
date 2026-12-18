@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node src/boot.js",
-    "dev": "node --watch-path=src/boot.js --watch-path=src/routes --watch-path=src/lib --watch-path=src/middleware --watch-path=src/pointcloudViewer --watch-path=src/config src/boot.js",
+    "dev": "node --watch-path=src src/boot.js",
     "verify:glb": "node scripts/verify-glb-deploy.js",
     "test:bucket": "node scripts/test-bucket-connection.mjs",
     "verify:storage": "node scripts/verify-file-storage.mjs",
