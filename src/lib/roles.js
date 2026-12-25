@@ -9,6 +9,7 @@ export const DB_USER_ROLES = [
   'Accounts',
   'Stores',
   'Super Admin',
+  'Field Inspector',
 ]
 
 const DB_USER_ROLE_LOOKUP = new Map(DB_USER_ROLES.map((r) => [r.toLowerCase(), r]))
@@ -26,7 +27,15 @@ function isSiteEngineerKey(key) {
   )
 }
 
-/** Map DB user_role to frontend roles: superadmin | bmcuser | siteengg */
+function isFieldInspectorKey(key) {
+  return (
+    key === 'field inspector' ||
+    key === 'fieldinspector' ||
+    key === 'field_inspector'
+  )
+}
+
+/** Map DB user_role to frontend roles: superadmin | bmcuser | fieldinspector | siteengg */
 export function normalizeAppRole(raw) {
   const r = String(raw || '')
     .trim()
@@ -35,6 +44,7 @@ export function normalizeAppRole(raw) {
     return 'superadmin'
   }
   if (r.includes('bmc') || r === 'bmcuser') return 'bmcuser'
+  if (isFieldInspectorKey(r)) return 'fieldinspector'
   return 'siteengg'
 }
 
@@ -51,7 +61,7 @@ export function isAdminOrBmcRole(raw) {
   if (r === 'superadmin' || r === 'super admin' || (r.includes('super') && r.includes('admin'))) {
     return true
   }
-  return isSiteEngineerKey(r)
+  return isSiteEngineerKey(r) || isFieldInspectorKey(r)
 }
 
 /**
@@ -65,5 +75,6 @@ export function coerceDbUserRole(raw, defaultRole = DEFAULT_DB_USER_ROLE) {
     .toLowerCase()
   if (!key) return defaultRole
   if (isSiteEngineerKey(key)) return 'Site Engineer'
+  if (isFieldInspectorKey(key)) return 'Field Inspector'
   return DB_USER_ROLE_LOOKUP.get(key) || defaultRole
 }

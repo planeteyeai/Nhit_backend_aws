@@ -67,6 +67,7 @@ import {
   passwordChangeLockMessage,
 } from '../lib/loginRateLimit.js'
 import { createFixedWindowRateLimit, clientIp } from '../lib/rateLimit.js'
+import { createTwinRouter } from './twinRoutes.js'
 
 /** Cap login POSTs per IP (stops bcrypt CPU burn / flood even before lockout). */
 const loginRequestLimit = createFixedWindowRateLimit({
@@ -90,6 +91,7 @@ import { createGzip } from 'zlib'
 import { STRUCTURAL_RM_OPTIONS, NON_STRUCTURAL_RM_OPTIONS } from '../config/constants/repairOptions.js'
 import { RM_MEASUREMENT_MAP } from '../config/constants/measurementMap.js'
 import { buildBoqExcelBuffer } from '../lib/boqExcelExport.js'
+import { renderBoqPdf } from '../lib/boqPdfExport.js'
 import { BOQ_Items } from '../config/constants/boqItemsMeta.js'
 import { bearingRatingDesc, componentRatingDesc } from '../config/constants/ratings.js'
 import { processPanoramaUpload, listBridgePanoramas, deleteBridgePanorama } from '../lib/panaroma_3d.js'
@@ -259,6 +261,32 @@ function canonicalNonStructuralTableType(value) {
   const key = String(value || '').trim().toLowerCase()
   if (!key) return null
   return NON_STRUCTURAL_TABLE_TYPES.get(key) || null
+}
+
+/**
+ * BOQ non-structural split, same as the PHP BMC module (Boq::boq_list): Expansion Joint, Approaches,
+ * Wearing Coat, Drainage Spouts And Vest Holes, Handrails Parapets Crash Barriers, Utilities.
+ * Matching ignores case, commas and underscores (rows are stored as e.g. 'HANDRAILS, PARAPETS, CRASH BARRIERS',
+ * 'Handrails Parapets Crash Barriers' or 'expansion_joint'). Footpaths / non-structural elements stay non-structural.
+ */
+const BOQ_NON_STRUCTURAL_KEYS = new Set([
+  'expansion joint',
+  'approaches',
+  'wearing coat',
+  'drainage spouts and vest holes',
+  'handrails parapets crash barriers',
+  'utilities',
+  'footpaths',
+  'non structural elements',
+])
+
+function isBoqNonStructuralTableType(value) {
+  const key = String(value || '')
+    .toLowerCase()
+    .replace(/[,_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return BOQ_NON_STRUCTURAL_KEYS.has(key)
 }
 
 function resolveActorUserId(req) {
@@ -915,7 +943,7 @@ function formatReminderDate(value) {
 /** PHP apply_bridge_project_scope — site engineers see only their assigned project. */
 async function resolveSiteEngineerProjectName(req) {
   const role = String(req.user?.role || req.user?.userrole || '').toLowerCase()
-  if (!role.includes('site')) return ''
+  if (!role.includes('site') && role !== 'fieldinspector') return ''
   const uid = Number(req.user?.uid || 0)
   if (!uid) return ''
   try {
@@ -3454,14 +3482,15 @@ router.get('/inspection/last_approved/:bridgeId', async (req, res) => {
   }
 })
 
+// BOQ: same rule as the PHP BMC module (Inspection_model::getLastApprovedInspection):
+// status = 'Approved', newest bmc_inspection_status_date first.
 router.get('/boq/last_approved/:bridgeId', async (req, res) => {
   try {
     const [rows] = await pool.query(
       `SELECT * FROM bridge_inspection
        WHERE bridge_id = ?
          AND status = 'Approved'
-         AND bmc_inspection_status = 'Approved'
-       ORDER BY created_on DESC LIMIT 1`,
+       ORDER BY bmc_inspection_status_date DESC, created_on DESC, bridge_inspection_id DESC LIMIT 1`,
       [req.params.bridgeId]
     )
     res.json(rows[0] || null)
@@ -3498,12 +3527,8 @@ router.get('/boq/distress-data/:inspectionId', async (req, res) => {
        ORDER BY id ASC`,
       [inspectionId]
     )
-    const nonStructural = (allDistress || []).filter((r) =>
-      Boolean(canonicalNonStructuralTableType(r?.table_type))
-    )
-    const structural = (allDistress || []).filter(
-      (r) => !canonicalNonStructuralTableType(r?.table_type)
-    )
+    const nonStructural = (allDistress || []).filter((r) => isBoqNonStructuralTableType(r?.table_type))
+    const structural = (allDistress || []).filter((r) => !isBoqNonStructuralTableType(r?.table_type))
 
     let manual = []
     try {
@@ -3520,17 +3545,21 @@ router.get('/boq/distress-data/:inspectionId', async (req, res) => {
 
     let bearings = []
     try {
+      // PHP parity (getInspectionDistresSpan): only BEARING ratings (all ratings 1-5), not every component rating.
       const [b] = await pool.query(
         `SELECT *
          FROM inspection_component_rating
-         WHERE bridge_inspection_id = ? AND status = 'Active'
+         WHERE bridge_inspection_id = ?
+           AND LOWER(component_type) = 'bearing'
+           AND (status IS NULL OR LOWER(status) <> 'inactive')
          ORDER BY id ASC`,
         [inspectionId]
       )
       bearings = (b || []).map((row) => ({
         ...row,
         table_type: 'Bearing Name',
-        distress_type: row.component_name || row.component_type || 'Bearing',
+        distress_type: row.bearing_type || row.component_name || 'Bearing',
+        name_of_span: row.bearing_and_pedestal_name || '',
         distress_length: 0,
         distress_width: 0,
         distress_depth: 0,
@@ -3542,20 +3571,25 @@ router.get('/boq/distress-data/:inspectionId', async (req, res) => {
     let pedestals = []
     try {
       const [p] = await pool.query(
-        `SELECT bpc_id, bridge_inspection_id, pedestal_condition, repair_methodology
-         FROM bearing_and_pedistal_condition
-         WHERE bridge_inspection_id = ?
-         ORDER BY bpc_id ASC`,
+        `SELECT BAPC.*
+         FROM bearing_and_pedistal_condition AS BAPC
+         JOIN bearing_and_pedistal AS BAP ON BAP.bearing_and_pedistal_id = BAPC.bearing_and_pedistal_id
+         WHERE BAPC.bridge_inspection_id = ?
+         ORDER BY BAPC.bpc_id ASC`,
         [inspectionId]
       )
+      // PHP parity: pedestal rows carry their own condition, span name, L/W/D and X/Y distances.
       pedestals = (p || []).map((row) => ({
         ...row,
         id: row.bpc_id,
         table_type: 'Pedestal Name',
         distress_type: row.pedestal_condition || 'Pedestal',
-        distress_length: 0,
-        distress_width: 0,
-        distress_depth: 0,
+        name_of_span: row.name_of_span || '',
+        distress_length: Number(row.pedestal_condition_length) || 0,
+        distress_width: Number(row.pedestal_condition_width) || 0,
+        distress_depth: Number(row.pedestal_condition_depth) || 0,
+        distance_of_distress_x: row.pedestal_condition_distance_x ?? '',
+        distance_of_distress_y: row.pedestal_condition_distance_y ?? '',
       }))
     } catch {
       pedestals = []
@@ -9559,12 +9593,8 @@ router.get('/boq/export/:bridgeId', async (req, res) => {
        ORDER BY id ASC`,
       [inspectionId]
     )
-    const nonStructural = (allDistress || []).filter((r) =>
-      Boolean(canonicalNonStructuralTableType(r?.table_type))
-    )
-    const structural = (allDistress || []).filter(
-      (r) => !canonicalNonStructuralTableType(r?.table_type)
-    )
+    const nonStructural = (allDistress || []).filter((r) => isBoqNonStructuralTableType(r?.table_type))
+    const structural = (allDistress || []).filter((r) => !isBoqNonStructuralTableType(r?.table_type))
 
     let manual = []
     try {
@@ -9793,7 +9823,10 @@ function pipePdf(res, filename, build, pdfOpts = {}) {
   doc.end()
 }
 
-router.post('/index.php/bmc/inspection/generate_boq_pdf', uploadNone, async (req, res) => {
+// Accepts text fields plus optional structure_layout_image[] uploads (kept in memory, embedded in the PDF).
+const uploadBoqPdf = multer({ limits: { fileSize: 10 * 1024 * 1024, files: 10 } }).any()
+
+router.post('/index.php/bmc/inspection/generate_boq_pdf', uploadBoqPdf, async (req, res) => {
   const id = Number(req.body?.bridge_inspection_id || req.body?.inspection_id || 0)
   if (!id) return sendPlaceholderPdf(res, 'boq-report.pdf')
   try {
@@ -9813,6 +9846,31 @@ router.post('/index.php/bmc/inspection/generate_boq_pdf', uploadNone, async (req
     // continue to PDF
   }
 
+  // Preferred path: render exactly what the BOQ screen shows (sent by the client as boq_payload).
+  let boqPayload = null
+  try {
+    boqPayload = req.body?.boq_payload ? JSON.parse(req.body.boq_payload) : null
+  } catch {
+    boqPayload = null
+  }
+  if (boqPayload && Array.isArray(boqPayload.sections)) {
+    const images = (req.files || [])
+      .filter((f) => /^image\/(png|jpe?g)$/i.test(f.mimetype || ''))
+      .map((f) => f.buffer)
+    return pipePdf(
+      res,
+      `boq-${id}.pdf`,
+      (doc) =>
+        renderBoqPdf(doc, boqPayload, {
+          reportDate: req.body?.report_date || '',
+          remarks: req.body?.remarks || '',
+          conclusion: req.body?.conclusion_report || '',
+          causes: req.body?.causes_of_distress || '',
+          images,
+        }),
+      { size: 'A4', layout: 'landscape', margin: 24 }
+    )
+  }
   const [iRows] = await pool.query(
     `SELECT i.*, b.bridge_identity_no, b.chainage, b.popular_name_of_bridge, b.project_name
      FROM bridge_inspection i
@@ -10308,5 +10366,8 @@ router.post('/insar/refresh', requireAuth, async (_req, res) => {
     return res.status(500).json({ success: false, message: e?.message || 'Failed' })
   }
 })
+
+// Visual Bridge Twin + Smart Delta (Field Inspector)
+router.use(createTwinRouter())
 
 export default router
