@@ -3547,12 +3547,17 @@ router.get('/boq/distress-data/:inspectionId', async (req, res) => {
     try {
       // PHP parity (getInspectionDistresSpan): only BEARING ratings (all ratings 1-5), not every component rating.
       const [b] = await pool.query(
-        `SELECT *
-         FROM inspection_component_rating
-         WHERE bridge_inspection_id = ?
-           AND LOWER(component_type) = 'bearing'
-           AND (status IS NULL OR LOWER(status) <> 'inactive')
-         ORDER BY id ASC`,
+        // bearing_condition = the observation lines ticked on the Observation Table (bearing_rating_details).
+        `SELECT icr.*, brd.bearing_condition AS bearing_condition
+         FROM inspection_component_rating icr
+         LEFT JOIN bearing_rating_details brd
+           ON brd.bridge_inspection_id = icr.bridge_inspection_id
+          AND LOWER(brd.component_type) = 'bearing'
+          AND brd.form_no = icr.form_no
+         WHERE icr.bridge_inspection_id = ?
+           AND LOWER(icr.component_type) = 'bearing'
+           AND (icr.status IS NULL OR LOWER(icr.status) <> 'inactive')
+         ORDER BY icr.id ASC`,
         [inspectionId]
       )
       bearings = (b || []).map((row) => ({

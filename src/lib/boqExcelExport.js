@@ -366,7 +366,14 @@ export async function buildBoqExcelBuffer(payload = {}) {
           item.qty,
         ]),
       )
-      r.height = 28
+      // Observation may carry several lines (bearing: ticked observations) — wrap and grow the row.
+      const obsCell = r.getCell(3)
+      obsCell.alignment = { ...(obsCell.alignment || {}), wrapText: true, vertical: 'top' }
+      const obsCols = Math.max(Number(ws.getColumn(3).width) || 30, 10)
+      const obsLines = String(item.observation || '')
+        .split('\n')
+        .reduce((n, line) => n + Math.max(1, Math.ceil(line.length / obsCols)), 0)
+      r.height = Math.max(28, obsLines * 13 + 4)
       if (r.number % 2 === 0) styleFill(r, ZEBRA)
       r.getCell(12).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } }
       r.getCell(16).font = { bold: true }
